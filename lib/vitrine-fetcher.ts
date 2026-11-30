@@ -137,6 +137,22 @@ function isGoogleMapsWebHost(hostname: string): boolean {
   );
 }
 
+function circuitKeyForUrl(parsedUrl: URL): string {
+  const host = parsedUrl.hostname.toLowerCase();
+  if (isGoogleMapsWebHost(host)) {
+    if (parsedUrl.pathname.startsWith("/maps/preview/")) {
+      return `${host}:maps_preview`;
+    }
+    if (
+      parsedUrl.pathname === "/search" &&
+      parsedUrl.searchParams.get("tbm") === "map"
+    ) {
+      return `${host}:maps_search`;
+    }
+  }
+  return host;
+}
+
 function isShortenerHost(hostname: string): boolean {
   const h = hostname.toLowerCase();
   return (
@@ -311,8 +327,9 @@ export function createResilientFetch(
       registry.stats.cacheMisses++;
     }
 
-    // 2. Per-host circuit breaker check
-    const circuit = registry.circuits.get(host);
+    // 2. Per-host (and per-Google-endpoint) circuit breaker check
+    const circuitKey = circuitKeyForUrl(parsedUrl);
+    const circuit = registry.circuits.get(circuitKey);
     const currentNow = now();
     let isHalfOpenProbe = false;
     if (circuit && circuit.cooldownUntil > currentNow) {
@@ -400,7 +417,7 @@ export function createResilientFetch(
         // Update circuit breaker state based on outcome
         const status = response.status;
         if (status === 429) {
-          const prev = registry.circuits.get(host) ?? {
+          const prev = registry.circuits.get(circuitKey) ?? {
             consecutiveFailures: 0,
             cooldownUntil: 0,
             halfOpenInFlight: false,
@@ -425,10 +442,10 @@ export function createResilientFetch(
             );
             prev.cooldownUntil = now() + cooldownMs;
           }
-          registry.circuits.set(host, prev);
+          registry.circuits.set(circuitKey, prev);
         } else if (status >= 200 && status < 400) {
-          if (registry.circuits.has(host)) {
-            registry.circuits.delete(host);
+          if (registry.circuits.has(circuitKey)) {
+            registry.circuits.delete(circuitKey);
           }
         } else if (isHalfOpenProbe && circuit) {
           circuit.halfOpenInFlight = false;

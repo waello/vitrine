@@ -1016,7 +1016,10 @@ async function readGooglePage(
       }
     }
 
-    const isPreviewApi = current.pathname.startsWith("/maps/preview/");
+    const isPreviewApi =
+      current.pathname.startsWith("/maps/preview/") ||
+      (current.pathname === "/search" &&
+        current.searchParams.get("tbm") === "map");
     const headers: Record<string, string> = {
       "User-Agent": BROWSER_UA,
       Accept: isPreviewApi
@@ -1109,7 +1112,7 @@ async function readGooglePage(
             recoverable: true,
           });
         }
-      } else if (response.status === 404) {
+      } else if (response.status === 404 && !isPreviewApi) {
         diagnostics.push({
           stage: "maps_public",
           code: "http_404_not_found",
@@ -1180,6 +1183,33 @@ function buildDirectPbUrl(
   url.searchParams.set("hl", "en");
   url.searchParams.set("pb", pb);
   return url;
+}
+
+function buildMapsSearchTbmUrl(
+  query: string,
+  coords?: { lat: number; lng: number } | null,
+): URL {
+  const lat = coords?.lat ?? 36.8065;
+  const lng = coords?.lng ?? 10.1815;
+  const pb = `!4m12!1m3!1d3000!2d${lng}!3d${lat}!2m3!1f0!2f0!3f0!3m2!1i1024!2i768!4f13.1!7i20!10b1`;
+  const url = new URL("/search", GOOGLE_ORIGIN);
+  url.searchParams.set("tbm", "map");
+  url.searchParams.set("authuser", "0");
+  url.searchParams.set("hl", "en");
+  url.searchParams.set("gl", "tn");
+  url.searchParams.set("q", query.trim());
+  url.searchParams.set("pb", pb);
+  return url;
+}
+
+function approxDistanceMeters(
+  lat1: number,
+  lng1: number,
+  lat2: number,
+  lng2: number,
+): number {
+  const dx = (lng2 - lng1) * Math.cos((((lat1 + lat2) / 2) * Math.PI) / 180);
+  return 111_200 * Math.hypot(lat2 - lat1, dx);
 }
 
 const KNOWN_MAPS_CATEGORY_RE =
@@ -1307,86 +1337,15 @@ export async function readPublicPlaceDetailed(
   const attemptSignal = () =>
     AbortSignal.any([signal, AbortSignal.timeout(pageTimeoutMs)]);
 
-  // Fetch main Maps HTML page once and reuse across Strategies 1, 3, 4, 5
-  const pagesToFetch: URL[] = [url];
-  if (expected.feature && !expected.cid) {
-    try {
-      const derivedCid = BigInt(expected.feature.split(":")[1]).toString();
-      pagesToFetch.push(new URL(`/maps?cid=${derivedCid}`, GOOGLE_ORIGIN));
-    } catch {
-      // ignore invalid hex
-    }
-  }
-
   let fetchedHtml = "";
   let fetchedSearchLink = "";
   let htmlRateLimited = false;
   let pbRateLimited = false;
 
-  // Strategy 1: /maps/preview/place preload link from HTML
-  attemptedStrategies.push("maps_preview_place");
-  for (const pageUrl of pagesToFetch) {
-    if (signal.aborted) break;
-    const pageRes = await readGooglePage(
-      pageUrl,
-      attemptSignal(),
-      fetchImpl,
-      diagnostics,
-    );
-    if (!pageRes) continue;
-    if (pageRes.status === 429) {
-      htmlRateLimited = true;
-      break;
-    }
-    if (!pageRes.body) continue;
-    if (!fetchedHtml) fetchedHtml = pageRes.body;
-
-    const previewHref = findPreviewLinkHref(
-      pageRes.body,
-      "/maps/preview/place?",
-    );
-    if (previewHref) {
-      const detailsUrl = new URL(
-        previewHref.replace(/&amp;/g, "&"),
-        GOOGLE_ORIGIN,
-      );
-      const pb = detailsUrl.searchParams.get("pb");
-      if (pb?.includes("!3m2!2i4!5b1")) {
-        detailsUrl.searchParams.set(
-          "pb",
-          pb.replace("!3m2!2i4!5b1", "!3m2!2i10!5b1"),
-        );
-      }
-      const pbRes = await readGooglePage(
-        detailsUrl,
-        attemptSignal(),
-        fetchImpl,
-        diagnostics,
-      );
-      if (pbRes?.status === 429) {
-        pbRateLimited = true;
-        break;
-      }
-      if (pbRes?.body) {
-        const json = parsePbJson(pbRes.body, diagnostics);
-        const place = json ? parsePlacePayload(json[6], url.href) : null;
-        if (place && matchesExpectedIdentity(place, expected)) {
-          return { place, attemptedStrategies, diagnostics };
-        }
-      }
-    }
-
-    if (!fetchedSearchLink) {
-      fetchedSearchLink = findPreviewLinkHref(
-        pageRes.body,
-        "/maps/preview/search?",
-      );
-    }
-  }
-
-  // Strategy 2: Direct /maps/preview/place PB lookup using ftid or cid
-  if (derivedFtid && !pbRateLimited && !signal.aborted) {
-    attemptedStrategies.push("direct_pb_lookup");
+  // Strategy 1 (Fast Path): Direct /maps/preview/place PB lookup when ftid or cid is in URL
+  // Runs BEFORE heavy 210 KB HTML shell to cut latency & avoid HTML 429s blocking PB lookups.
+  if (derivedFtid && !signal.aborted) {
+    attemptedStrategies.push("direct_pb_lookup", "maps_preview_place");
     const directUrl = buildDirectPbUrl(derivedFtid, coords);
     const pbRes = await readGooglePage(
       directUrl,
@@ -1406,6 +1365,81 @@ export async function readPublicPlaceDetailed(
     }
   }
 
+  // Strategy 2: Fetch main Maps HTML page once and reuse across preload link, APP_INIT & OG fallback
+  const pagesToFetch: URL[] = [url];
+  if (expected.feature && !expected.cid && !pbRateLimited) {
+    try {
+      const derivedCid = BigInt(expected.feature.split(":")[1]).toString();
+      pagesToFetch.push(new URL(`/maps?cid=${derivedCid}`, GOOGLE_ORIGIN));
+    } catch {
+      // ignore invalid hex
+    }
+  }
+
+  if (!attemptedStrategies.includes("maps_preview_place")) {
+    attemptedStrategies.push("maps_preview_place");
+  }
+  for (const pageUrl of pagesToFetch) {
+    if (signal.aborted) break;
+    const pageRes = await readGooglePage(
+      pageUrl,
+      attemptSignal(),
+      fetchImpl,
+      diagnostics,
+    );
+    if (!pageRes) continue;
+    if (pageRes.status === 429) {
+      htmlRateLimited = true;
+      break;
+    }
+    if (!pageRes.body) continue;
+    if (!fetchedHtml) fetchedHtml = pageRes.body;
+
+    if (!pbRateLimited) {
+      const previewHref = findPreviewLinkHref(
+        pageRes.body,
+        "/maps/preview/place?",
+      );
+      if (previewHref) {
+        const detailsUrl = new URL(
+          previewHref.replace(/&amp;/g, "&"),
+          GOOGLE_ORIGIN,
+        );
+        const pb = detailsUrl.searchParams.get("pb");
+        if (pb?.includes("!3m2!2i4!5b1")) {
+          detailsUrl.searchParams.set(
+            "pb",
+            pb.replace("!3m2!2i4!5b1", "!3m2!2i10!5b1"),
+          );
+        }
+        const pbRes = await readGooglePage(
+          detailsUrl,
+          attemptSignal(),
+          fetchImpl,
+          diagnostics,
+        );
+        if (pbRes?.status === 429) {
+          pbRateLimited = true;
+          break;
+        }
+        if (pbRes?.body) {
+          const json = parsePbJson(pbRes.body, diagnostics);
+          const place = json ? parsePlacePayload(json[6], url.href) : null;
+          if (place && matchesExpectedIdentity(place, expected)) {
+            return { place, attemptedStrategies, diagnostics };
+          }
+        }
+      }
+    }
+
+    if (!fetchedSearchLink) {
+      fetchedSearchLink = findPreviewLinkHref(
+        pageRes.body,
+        "/maps/preview/search?",
+      );
+    }
+  }
+
   // Strategy 3: window.APP_INITIALIZATION_STATE balanced JSON extraction
   if (fetchedHtml && !signal.aborted) {
     attemptedStrategies.push("app_initialization_state");
@@ -1418,29 +1452,67 @@ export async function readPublicPlaceDetailed(
     }
   }
 
-  // Strategy 4: /maps/preview/search for search queries or preload search links
-  const searchQuery =
+  // Strategy 4: Live /search?tbm=map PB search (plus preload/legacy /maps/preview/search)
+  const explicitSearchQuery = (
     url.searchParams.get("query") ||
     url.searchParams.get("q") ||
     (decodedPath.startsWith("/maps/search/")
       ? decodedPath.slice("/maps/search/".length).split("/")[0].replace(/\+/g, " ")
-      : "");
-  if (
-    (fetchedSearchLink || searchQuery) &&
-    !(htmlRateLimited && pbRateLimited) &&
-    !signal.aborted
-  ) {
-    attemptedStrategies.push("maps_preview_search");
-    const searchUrl = fetchedSearchLink
-      ? new URL(fetchedSearchLink.replace(/&amp;/g, "&"), GOOGLE_ORIGIN)
-      : (() => {
-          const u = new URL("/maps/preview/search", GOOGLE_ORIGIN);
-          u.searchParams.set("authuser", "0");
-          u.searchParams.set("hl", "en");
-          u.searchParams.set("q", searchQuery);
-          return u;
-        })();
+      : "")
+  ).trim();
 
+  const rawPlaceSlug = decodedPath.startsWith("/maps/place/")
+    ? decodedPath.slice("/maps/place/".length).split("/")[0].replace(/\+/g, " ").trim()
+    : "";
+  const placeSlugQuery =
+    rawPlaceSlug && !/^-?\d+(?:\.\d+)?\s*,\s*-?\d+(?:\.\d+)?$/.test(rawPlaceSlug)
+      ? rawPlaceSlug
+      : "";
+
+  const searchQuery =
+    explicitSearchQuery ||
+    (htmlRateLimited || pbRateLimited || !fetchedHtml ? placeSlugQuery : "");
+
+  const extractMatchingSearchPlace = (
+    body: string,
+    diagSink: ExtractionDiagnostic[],
+    requireProximityIfNoId: boolean,
+  ): PublicPlacePayload | null => {
+    const json = parsePbJson(body, diagSink);
+    const rows = json ? list(field(json, 0, 1)) : [];
+    for (const row of rows) {
+      const candidate = parsePlacePayload(field(row, 14), url.href);
+      if (!candidate || !matchesExpectedIdentity(candidate, expected)) {
+        continue;
+      }
+      if (
+        requireProximityIfNoId &&
+        !expected.feature &&
+        !expected.cid &&
+        !expected.placeId &&
+        coords &&
+        typeof candidate.latitude === "number" &&
+        typeof candidate.longitude === "number"
+      ) {
+        const dist = approxDistanceMeters(
+          coords.lat,
+          coords.lng,
+          candidate.latitude,
+          candidate.longitude,
+        );
+        if (dist > 1_500) continue;
+      }
+      return candidate;
+    }
+    return null;
+  };
+
+  if (fetchedSearchLink && !signal.aborted) {
+    attemptedStrategies.push("maps_preview_search");
+    const searchUrl = new URL(
+      fetchedSearchLink.replace(/&amp;/g, "&"),
+      GOOGLE_ORIGIN,
+    );
     const searchRes = await readGooglePage(
       searchUrl,
       attemptSignal(),
@@ -1448,12 +1520,65 @@ export async function readPublicPlaceDetailed(
       diagnostics,
     );
     if (searchRes?.body) {
-      const json = parsePbJson(searchRes.body, diagnostics);
-      const rows = json ? list(field(json, 0, 1)) : [];
-      for (const row of rows) {
-        const candidate = parsePlacePayload(field(row, 14), url.href);
-        if (candidate && matchesExpectedIdentity(candidate, expected)) {
-          return { place: candidate, attemptedStrategies, diagnostics };
+      const matched = extractMatchingSearchPlace(
+        searchRes.body,
+        diagnostics,
+        false,
+      );
+      if (matched) {
+        return { place: matched, attemptedStrategies, diagnostics };
+      }
+    }
+  }
+
+  if (searchQuery && !signal.aborted) {
+    // 4a. Live Google Maps /search?tbm=map endpoint (independent rate-limit bucket from /maps/place)
+    attemptedStrategies.push("maps_search_tbm");
+    const tbmUrl = buildMapsSearchTbmUrl(searchQuery, coords);
+    const tbmRes = await readGooglePage(
+      tbmUrl,
+      attemptSignal(),
+      fetchImpl,
+      diagnostics,
+    );
+    if (tbmRes?.body) {
+      const tbmDiags: ExtractionDiagnostic[] = [];
+      const matched = extractMatchingSearchPlace(
+        tbmRes.body,
+        tbmDiags,
+        !explicitSearchQuery,
+      );
+      if (matched) {
+        return { place: matched, attemptedStrategies, diagnostics };
+      }
+    }
+
+    // 4b. Legacy /maps/preview/search fallback for explicit search URLs
+    if (
+      explicitSearchQuery &&
+      !fetchedSearchLink &&
+      !pbRateLimited &&
+      !signal.aborted
+    ) {
+      attemptedStrategies.push("maps_preview_search");
+      const previewSearchUrl = new URL("/maps/preview/search", GOOGLE_ORIGIN);
+      previewSearchUrl.searchParams.set("authuser", "0");
+      previewSearchUrl.searchParams.set("hl", "en");
+      previewSearchUrl.searchParams.set("q", explicitSearchQuery);
+      const searchRes = await readGooglePage(
+        previewSearchUrl,
+        attemptSignal(),
+        fetchImpl,
+        diagnostics,
+      );
+      if (searchRes?.body) {
+        const matched = extractMatchingSearchPlace(
+          searchRes.body,
+          diagnostics,
+          false,
+        );
+        if (matched) {
+          return { place: matched, attemptedStrategies, diagnostics };
         }
       }
     }

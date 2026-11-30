@@ -1429,7 +1429,11 @@ export async function readMapsSourceDetailed(
     !array(sidecarListing?.hours).length &&
     !array(sidecarListing?.reviews).length;
 
-  if ((!existingMatches || sidecarNeedsMetadata) && !requestSignal.aborted) {
+  if (
+    !preview.short &&
+    (!existingMatches || sidecarNeedsMetadata) &&
+    !requestSignal.aborted
+  ) {
     const publicRes = await readPublicPlaceDetailed(
       preview.url,
       requestSignal,

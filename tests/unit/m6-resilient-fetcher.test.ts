@@ -455,4 +455,113 @@ describe("M6 Internal Resilient Fetcher, D1 Cache, Places Fast-Path & Overpass F
       resetSwarmState();
     }
   });
+
+  it("isolates Google Maps circuit buckets (HTML vs PB vs tbm=map), recovers via /search?tbm=map, and passes unresolved short links to sidecar", async () => {
+    // 1. HTML 429 on /maps/place MUST NOT short-circuit /maps/preview/place or /search?tbm=map
+    const fetcher = createResilientFetch(
+      async (input) => {
+        const u = String(input);
+        if (u.includes("/maps/place/")) {
+          return new Response("Too Many Requests", { status: 429 });
+        }
+        return new Response(")]}'[]", {
+          status: 200,
+          headers: { "content-type": "application/json" },
+        });
+      },
+      { isolated: true, disablePacing: true },
+    );
+
+    const htmlRes = await fetcher("https://www.google.com/maps/place/YaBon");
+    expect(htmlRes.status).toBe(429);
+    const pbRes = await fetcher(
+      "https://www.google.com/maps/preview/place?authuser=0&hl=en&pb=123",
+    );
+    expect(pbRes.status).toBe(200);
+    const tbmRes = await fetcher(
+      "https://www.google.com/search?tbm=map&authuser=0&hl=en&q=YaBon&pb=123",
+    );
+    expect(tbmRes.status).toBe(200);
+
+    // 2. When /maps/preview/place and HTML both return 429, /search?tbm=map still extracts full venue
+    const placeArr: unknown[] = new Array(210).fill(null);
+    placeArr[4] = [null, null, "$$", null, null, null, null, 4.6, 112];
+    placeArr[9] = [null, null, 36.8802852, 10.3277684];
+    placeArr[10] = "0x12e2b48d49f87673:0x5e2b3058dcbbc35c";
+    placeArr[11] = "YaBon";
+    placeArr[13] = ["Fish restaurant"];
+    placeArr[39] = "Rue 2 mars 1924, La Marsa 2070, Tunisia";
+    placeArr[78] = "ChIJc3b4SY204hIRXMO73FgwK14";
+    placeArr[178] = [["+216 98 345 160"]];
+    const searchRow: unknown[] = new Array(15).fill(null);
+    searchRow[14] = placeArr;
+    const tbmJson = ")]}'" + JSON.stringify([[null, [searchRow]]]);
+
+    const tbmExtract = await extractMapsLink(
+      "https://www.google.com/maps/place/YaBon/@36.8802852,10.3277684,17z/data=!4m2!3m1!1s0x12e2b48d49f87673:0x5e2b3058dcbbc35c",
+      {
+        resolveDns: async () => ["93.184.216.34"],
+        fetch: createResilientFetch(
+          async (input) => {
+            const u = String(input);
+            if (u.includes("/search?tbm=map")) {
+              return new Response(tbmJson, {
+                status: 200,
+                headers: { "content-type": "application/json" },
+              });
+            }
+            return new Response("Too Many Requests", { status: 429 });
+          },
+          { isolated: true, disablePacing: true },
+        ),
+      },
+    );
+    expect(tbmExtract.ok).toBe(true);
+    expect(tbmExtract.venue?.name).toBe("YaBon");
+    expect(tbmExtract.venue?.rating).toBe(4.6);
+    expect(tbmExtract.venue?.phone).toBe("+21698345160");
+    expect(tbmExtract.attemptedStrategies).toContain("maps_search_tbm");
+
+    // 3. Short link blocked/429 on Worker still passes through to configured sidecar
+    const shortPassthrough = await extractMapsLink(
+      "https://maps.app.goo.gl/BlockedOnEdge123",
+      {
+        sidecarUrl: "http://127.0.0.1:8788",
+        resolveDns: async () => ["93.184.216.34"],
+        fetch: async (input) => {
+          const u = String(input);
+          if (u.includes("maps.app.goo.gl/BlockedOnEdge123")) {
+            return new Response("Too Many Requests", { status: 429 });
+          }
+          if (u === "http://127.0.0.1:8788/lookup") {
+            return new Response(
+              JSON.stringify({
+                listing: {
+                  name: "Zit w Zitoon",
+                  source:
+                    "https://www.google.com/maps/place/Zit+w+Zitoon/@36.8842924,10.3311013,17z/data=!4m2!3m1!1s0x12e2b5906a3790c9:0xf86767777b1d6938",
+                  address: "Rue Salambo, Marsa 2070, Tunisia",
+                  phone: "+216 26 636 251",
+                  rating: 4.7,
+                  reviewCount: 451,
+                  hours: [{ day: 1, open: "12:00", close: "23:30" }],
+                  reviews: ["Authentic Tunisian food"],
+                  photoUrls: [],
+                  galleryUrls: [],
+                  orderUrls: [],
+                },
+              }),
+              { status: 200, headers: { "content-type": "application/json" } },
+            );
+          }
+          return new Response("Not Found", { status: 404 });
+        },
+      },
+    );
+    expect(shortPassthrough.ok).toBe(true);
+    expect(shortPassthrough.venue?.name).toBe("Zit w Zitoon");
+    expect(shortPassthrough.venue?.rating).toBe(4.7);
+    expect(shortPassthrough.attemptedStrategies).toContain("sidecar_lookup");
+  });
 });
+

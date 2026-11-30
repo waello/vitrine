@@ -520,6 +520,20 @@ function buildDirectPbUrl(ftid, coords) {
   return url;
 }
 
+function buildMapsSearchTbmUrl(query, coords) {
+  const lat = coords?.lat ?? 36.8065;
+  const lng = coords?.lng ?? 10.1815;
+  const pb = `!4m12!1m3!1d3000!2d${lng}!3d${lat}!2m3!1f0!2f0!3f0!3m2!1i1024!2i768!4f13.1!7i20!10b1`;
+  const url = new URL("/search", GOOGLE_ORIGIN);
+  url.searchParams.set("tbm", "map");
+  url.searchParams.set("authuser", "0");
+  url.searchParams.set("hl", "en");
+  url.searchParams.set("gl", "tn");
+  url.searchParams.set("q", query.trim());
+  url.searchParams.set("pb", pb);
+  return url;
+}
+
 function parsePbBody(raw) {
   const trimmed = raw.trim();
   if (!trimmed) return null;
@@ -530,6 +544,68 @@ function parsePbBody(raw) {
   } catch {
     return null;
   }
+}
+
+function extractAppInitState(html) {
+  const marker = "APP_INITIALIZATION_STATE=";
+  const idx = html.indexOf(marker);
+  if (idx === -1) return null;
+  let start = idx + marker.length;
+  while (start < html.length && /\s/.test(html[start])) start++;
+  if (html[start] !== "[") return null;
+
+  let depth = 0;
+  let inString = false;
+  let escaped = false;
+  for (let i = start; i < html.length; i++) {
+    const ch = html[i];
+    if (inString) {
+      if (escaped) {
+        escaped = false;
+      } else if (ch === "\\") {
+        escaped = true;
+      } else if (ch === '"') {
+        inString = false;
+      }
+      continue;
+    }
+    if (ch === '"') {
+      inString = true;
+    } else if (ch === "[") {
+      depth++;
+    } else if (ch === "]") {
+      depth--;
+      if (depth === 0) {
+        try {
+          const parsed = JSON.parse(html.slice(start, i + 1));
+          return Array.isArray(parsed) ? parsed : null;
+        } catch {
+          return null;
+        }
+      }
+    }
+  }
+  return null;
+}
+
+function extractPlaceFromAppInit(html, sourceHref) {
+  const state = extractAppInitState(html);
+  if (!state) return null;
+  const strings = [];
+  scanStrings(state, strings, 0, 200);
+  for (const raw of strings) {
+    if (!raw.startsWith(")]}'")) continue;
+    const parsed = parsePbBody(raw);
+    if (!parsed) continue;
+    const direct = parseFastPlacePayload(parsed[6], sourceHref);
+    if (direct) return direct;
+    const rows = list(field(parsed, 0, 1));
+    for (const row of rows) {
+      const candidate = parseFastPlacePayload(field(row, 14), sourceHref);
+      if (candidate) return candidate;
+    }
+  }
+  return null;
 }
 
 async function readBounded(response) {
@@ -623,7 +699,7 @@ export async function fastLookupMapsPlace(initialUrl, signal, opts = {}) {
     }
   }
 
-  // Fast Path B: HTML shell -> /maps/preview/place preload link
+  // Fast Path B: HTML shell -> /maps/preview/place preload link or APP_INITIALIZATION_STATE
   if (!signal?.aborted) {
     const htmlRes = await fetchWithOptionalProxy(
       resolvedUrl.href,
@@ -673,8 +749,66 @@ export async function fastLookupMapsPlace(initialUrl, signal, opts = {}) {
           await pbRes.body?.cancel().catch(() => {});
         }
       }
+      const appInitPlace = extractPlaceFromAppInit(html, resolvedUrl.href);
+      if (appInitPlace) return appInitPlace;
     } else if (htmlRes) {
       await htmlRes.body?.cancel().catch(() => {});
+    }
+  }
+
+  // Fast Path C: Live /search?tbm=map PB lookup (works for /maps/search/..., ?q=..., or place name slug)
+  const searchQuery = (
+    resolvedUrl.searchParams.get("query") ||
+    resolvedUrl.searchParams.get("q") ||
+    (decodedPath.startsWith("/maps/search/")
+      ? decodedPath.slice("/maps/search/".length).split("/")[0].replace(/\+/g, " ")
+      : decodedPath.startsWith("/maps/place/")
+        ? decodedPath.slice("/maps/place/".length).split("/")[0].replace(/\+/g, " ")
+        : "")
+  ).trim();
+
+  if (
+    searchQuery &&
+    !/^-?\d+(?:\.\d+)?\s*,\s*-?\d+(?:\.\d+)?$/.test(searchQuery) &&
+    !signal?.aborted
+  ) {
+    const tbmUrl = buildMapsSearchTbmUrl(searchQuery, coords);
+    const tbmRes = await fetchWithOptionalProxy(
+      tbmUrl.href,
+      {
+        method: "GET",
+        redirect: "manual",
+        signal,
+        headers: {
+          "User-Agent": profile.ua,
+          Accept: "*/*",
+          "Accept-Language": profile.lang,
+          Referer: "https://www.google.com/maps/",
+          Cookie: GOOGLE_SOCS_COOKIE,
+        },
+      },
+      proxyPool,
+      fetchImpl,
+    ).catch(() => null);
+
+    if (tbmRes?.ok) {
+      const body = await readBounded(tbmRes);
+      const json = parsePbBody(body);
+      const rows = json ? list(field(json, 0, 1)) : [];
+      for (const row of rows) {
+        const candidate = parseFastPlacePayload(field(row, 14), resolvedUrl.href);
+        if (!candidate) continue;
+        if (derivedFtid && candidate.featureId) {
+          const [expL, expR] = derivedFtid.toLowerCase().split(":");
+          const [actL, actR] = candidate.featureId.toLowerCase().split(":");
+          if (expR !== actR || (expL !== "0x0" && actL !== "0x0" && expL !== actL)) {
+            continue;
+          }
+        }
+        return candidate;
+      }
+    } else if (tbmRes) {
+      await tbmRes.body?.cancel().catch(() => {});
     }
   }
 

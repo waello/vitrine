@@ -17,6 +17,7 @@ import { inferVenueKind } from "../vitrine-maps-public";
 import { readMapsSourceDetailed } from "../vitrine-maps-reader";
 import { inspectSource, mapsPin, type SourcePreview } from "../vitrine-source";
 import { resolveSourceUrlWithDiagnostics } from "../vitrine-source-resolve";
+import { hasConfiguredSidecar } from "../vitrine-swarm";
 
 function uniqueStrings(values: readonly string[]): string[] {
   const out: string[] = [];
@@ -125,7 +126,12 @@ export async function extractMapsLink(
     return finish(false, null);
   }
 
-  if (resolved.short) {
+  const sidecarConfigured = hasConfiguredSidecar(opts?.sidecarFetcher, opts);
+  const hasSecurityBlock = diagnostics.some(
+    (d) => d.code === "ssrf_blocked" || d.code === "dns_rebind_blocked",
+  );
+
+  if (resolved.short && (!sidecarConfigured || hasSecurityBlock)) {
     if (!diagnostics.length) {
       diagnostics.push({
         stage: "resolve",
