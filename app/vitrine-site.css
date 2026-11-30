@@ -1,0 +1,201 @@
+/* Restaurant sites and the preview use the same guest-facing components. */
+.venue-page-design {
+  container: venue / inline-size;
+  --venue-gutter: clamp(18px, 5cqw, 62px);
+}
+.venue-page-design .hosted-wrap { width: min(100% - var(--venue-gutter) * 2, 1160px); }
+.venue-layout-bistro.venue-page-design {
+  --venue-bg: #f9f7ef;
+  --venue-ink: #293024;
+  --venue-muted: #51594b;
+  --theme-light: #efeee4;
+}
+.venue-site-header { border-bottom: 1px solid var(--page-menu-line); }
+.venue-site-nav { display: flex; align-items: center; justify-content: space-between; min-height: 70px; gap: 18px; }
+.venue-site-nav nav { display: flex; align-items: center; gap: clamp(12px, 3cqw, 30px); font-size: .9rem; }
+.venue-site-nav nav a { padding-block: 10px; }
+.venue-site-nav nav a:hover { text-decoration: underline; text-underline-offset: 4px; }
+.venue-site-brand { min-width: 0; }
+.venue-site-brand .venue-wordmark { display: block; font-size: clamp(1.22rem, 3cqw, 1.8rem); line-height: 1; overflow-wrap: anywhere; }
+
+.venue-hero-editorial .venue-hero-visual { position: absolute; inset: 0; margin: 0; z-index: -2; }
+.venue-hero-editorial .venue-cover { width: 100%; height: 100%; object-fit: cover; }
+.venue-hero-editorial .venue-hero-visual figcaption {
+  position: absolute; z-index: 1; inset: auto 0 0 auto; padding: 5px 9px;
+  color: #fff; background: #1f231ce5; font-size: .75rem; line-height: 1.2;
+}
+.venue-hero-editorial.venue-hero-image:has(figcaption) .venue-hero-visual { z-index: -1; }
+.venue-hero-editorial.venue-hero-image:has(figcaption)::after { z-index: -1; pointer-events: none; }
+.venue-hero-editorial .venue-location { font: 650 .85rem/1.35 var(--sans); letter-spacing: .025em; }
+.venue-hero-editorial h1 { font-weight: 400; font-size: clamp(3.3rem, 8.6cqw, 8.4rem); line-height: .88; letter-spacing: -.05em; }
+.venue-hero-editorial .venue-hero-actions { gap: 10px; margin-top: 24px; }
+.venue-hero-editorial .button { min-height: 45px; padding-inline: 16px; }
+.venue-layout-bistro .venue-hero-editorial .venue-hero-visual { position: relative; inset: auto; margin: 0; grid-column: 2; grid-row: 1; z-index: 0; }
+.venue-layout-bistro .venue-hero-editorial .venue-cover { position: static; display: block; min-height: 0; max-height: none; border-radius: 0; }
+.venue-layout-bistro.venue-page-design .venue-hero-editorial {
+  width: 100%; margin: 0; padding: 0; overflow: hidden; background: #263225; color: #fff9eb;
+}
+.venue-layout-bistro.venue-page-design .venue-hero-editorial:not(.venue-hero-image) .venue-hero-copy {
+  padding-block: clamp(32px, 6cqw, 72px);
+}
+.venue-layout-bistro.venue-page-design .venue-hero-editorial.venue-hero-image { grid-template-columns: minmax(0, .88fr) minmax(0, 1.12fr); gap: 0; }
+.venue-layout-bistro.venue-page-design .venue-hero-editorial .venue-hero-copy {
+  padding: clamp(36px, 7cqw, 100px) clamp(18px, 6cqw, 105px);
+}
+.venue-layout-bistro.venue-page-design .venue-hero-editorial h1 {
+  font-size: clamp(3.5rem, 8.15cqw, 8.25rem); font-weight: 400; letter-spacing: -.045em;
+}
+.venue-layout-bistro.venue-page-design .venue-hero-editorial p { color: #f8edd6; }
+.venue-layout-bistro.venue-page-design .venue-hero-editorial .venue-location { color: #e1c7a3; }
+.venue-layout-bistro.venue-page-design .venue-hero-editorial .venue-hero-visual { align-self: stretch; }
+.venue-layout-bistro.venue-page-design .venue-hero-editorial .venue-cover { position: absolute; inset: 0; aspect-ratio: auto; }
+.venue-layout-bistro.venue-page-design .venue-hero-editorial .venue-primary { background: #f3e0bd; border-color: #f3e0bd; color: #252f23; }
+.venue-layout-bistro.venue-page-design .venue-hero-editorial .venue-outline { color: #fdf2df; border-color: #b8b39b; background: transparent; }
+.venue-layout-bistro.venue-page-design .venue-hero-editorial .venue-outline:hover { background: #f7eddd20; }
+.venue-layout-bistro.venue-page-design .venue-hero-editorial .venue-primary:hover { background: #f8e9cf; }
+.venue-layout-bistro .venue-hero-editorial .venue-hero-visual:has(figcaption) { z-index: 0; }
+
+.venue-page-design .venue-menu { padding-block: clamp(37px, 6.4cqw, 83px); border-top: 0; scroll-margin-top: 18px; }
+.venue-menu-title { display: flex; justify-content: space-between; align-items: baseline; flex-wrap: wrap; gap: 8px 15px; border-bottom: 1px solid var(--page-menu-line); padding-bottom: 15px; }
+.venue-page-design .venue-menu-title h2 { font-size: clamp(3rem, 7cqw, 6.15rem); line-height: .88; }
+.venue-menu-title span { color: var(--venue-muted); font-size: .87rem; white-space: nowrap; }
+.menu-source-note { color: var(--venue-muted); line-height: 1.45; font-size: .87rem; margin-top: 13px; }
+.menu-source-note a { text-decoration: underline; text-underline-offset: 3px; }
+
+.menu-directory {
+  container: menu / inline-size; display: grid; grid-template-columns: minmax(120px, 225px) minmax(0, 1fr);
+  gap: clamp(20px, 4cqw, 52px); align-items: start;
+}
+.venue-menu .menu-directory { margin-top: 26px; }
+.menu-directory .menu-directory-controls { border: 0; gap: 15px; margin: 0; }
+.menu-directory .dish-filter-row { grid-template-columns: minmax(0, 1fr); gap: 8px; padding: 0; }
+.menu-directory .dish-search,.menu-directory .dish-filter select { background: var(--venue-bg); }
+.menu-directory .dish-search { padding-left: 11px; gap: 9px; }
+.menu-directory .dish-search input[type="search"] { width: 100%; min-height: 43px; font: inherit; font-size: .94rem; }
+.menu-directory .dish-categories { display: grid; gap: 5px; padding: 0; }
+.menu-directory .dish-categories button {
+  display: flex; align-items: center; justify-content: space-between; gap: 6px; min-height: 43px; padding: 7px 9px;
+  border: 1px solid transparent; border-radius: 4px; text-align: start; white-space: normal;
+}
+.menu-directory .dish-categories button small { font-size: .74rem; font-variant-numeric: tabular-nums; color: var(--venue-muted); }
+.menu-directory .dish-categories button[aria-pressed="true"] {
+  background: var(--page-menu-paper); border-color: var(--page-menu-line); color: var(--venue-ink);
+}
+.menu-directory .dish-categories button:hover { background: var(--page-menu-paper); }
+.menu-directory-results { min-width: 0; }
+.menu-directory .dish-sections { grid-template-columns: minmax(0, 1fr); gap: 31px; }
+.menu-directory .dish-section h3 { font-size: clamp(1.76rem, 4.3cqw, 3.3rem); margin: 0 0 7px; }
+.menu-directory-entries { display: grid; grid-template-columns: minmax(0, 1fr); column-gap: clamp(18px, 4cqw, 52px); }
+@container menu (min-width: 750px) { .menu-directory-columns { grid-template-columns: repeat(2, minmax(0, 1fr)); } }
+.menu-directory .dish-entry { align-items: start; gap: 11px; border-top: 0; border-bottom: 1px solid var(--page-menu-line); padding: 13px 0; }
+.menu-directory .dish-entry:has(.menu-item-photo) { grid-template-columns: minmax(46px, 76px) minmax(0, 1fr) auto; }
+.menu-directory .dish-entry h4 { margin: 0; font-size: 1.03rem; }
+.menu-directory .dish-price { color: var(--venue-ink); font-weight: 600; font-variant-numeric: tabular-nums; font-size: .91rem; }
+.menu-directory .dish-details { margin-top: 3px; }
+.menu-item-photo { width: 100%; height: auto; aspect-ratio: 1.14; object-fit: cover; border-radius: 4px; }
+.menu-empty { border-block: 1px solid var(--page-menu-line); padding: 24px 0; color: var(--venue-muted); }
+.menu-empty .button { margin-top: 12px; }
+.menu-result-count { margin-bottom: 14px; color: var(--venue-muted); font-size: .83rem; }
+.table-menu-main .menu-directory .dish-sections { grid-template-columns: minmax(0, 1fr); }
+
+.venue-page-design .venue-visit-panel,.venue-page-design .venue-review-panel {
+  border-top: 1px solid var(--page-menu-line); padding-block: clamp(26px, 5cqw, 58px); gap: 20px;
+}
+.venue-page-design .venue-visit h2 { font-size: clamp(2.45rem, 6cqw, 4.25rem); }
+.venue-visit-panel h3 { font-size: 1.12rem; }
+.venue-hours { margin: 10px 0 12px; }
+.venue-hours div { display: flex; flex-wrap: wrap; justify-content: space-between; gap: 4px 12px; border-bottom: 1px solid var(--page-menu-line); padding: 10px 0; }
+.venue-hours dd { margin: 0; font-variant-numeric: tabular-nums; }
+.venue-page-design .venue-review-panel .venue-rating { display: flex; align-items: baseline; gap: 8px; margin-top: 0; }
+.venue-rating strong { font: 400 clamp(2.3rem, 5cqw, 4.35rem)/1 var(--serif); }
+.venue-page-design .venue-review-panel .venue-rating-source { margin: 5px 0 8px; color: var(--venue-muted); font-size: .82rem; }
+
+.import-page:has(.full-draft) { background: #eaece5; }
+.import-page:has(.full-draft) > .platform-header,.import-page:has(.full-draft) .import-heading { display: none; }
+.import-page:has(.full-draft) .import-main { width: 100%; margin: 0; padding: 0; max-width: none; }
+.full-draft { padding: 0; background: none; border: 0; border-radius: 0; }
+.preview-toolbar {
+  display: flex; align-items: center; justify-content: space-between; gap: 10px 18px;
+  background: #fff; border-bottom: 1px solid #dce0d5; padding: 10px clamp(14px, 4vw, 54px);
+}
+.preview-toolbar-leading,.preview-toolbar-controls,.preview-look { display: flex; align-items: center; gap: 10px; }
+.preview-toolbar-leading > span,.preview-look span { color: #4e594b; font-size: .86rem; }
+.preview-toolbar-leading > span { border-left: 1px solid #dce0d5; padding-left: 12px; }
+.preview-toolbar .button,.preview-look select { min-height: 43px; font-size: .88rem; }
+.preview-look select { max-width: 130px; border: 1px solid #dce0d5; border-radius: 5px; color: #2e382d; background-color: #fff; }
+.preview-devices { display: flex; gap: 2px; padding: 3px; background: #edf0e8; border-radius: 5px; }
+.preview-devices button { min-height: 35px; border: none; background: transparent; color: #404d40; padding: 5px 11px; border-radius: 4px; font-size: .84rem; }
+.preview-devices button[aria-pressed="true"] { color: #263225; background: #fff; box-shadow: 0 1px 3px #24321a22; }
+.preview-viewport { margin-inline: auto; }
+.preview-viewport-phone { max-width: 402px; margin: 18px auto; border: 1px solid #cfd4c9; box-shadow: 0 12px 36px #2632251f; }
+.draft-site { overflow: clip; }
+.draft-site a:not(.button,.venue-inline-link) { text-decoration: none; }
+.draft-site .menu-source-note a,.draft-site .venue-contact a,.draft-site .venue-footer a { text-decoration: underline; }
+.draft-site .venue-hero-copy { padding-block: inherit; }
+.import-preview-label { flex-wrap: wrap; }
+.draft-site-compact .venue-review-panel { margin-bottom: 12px; }
+
+@container venue (max-width: 660px) {
+  .venue-site-nav { min-height: 58px; gap: 9px; }
+  .venue-site-nav nav { font-size: .82rem; gap: 12px; }
+  .venue-site-nav > .button { display: none; }
+  .venue-layout-bistro.venue-page-design .venue-hero-editorial.venue-hero-image { grid-template-columns: minmax(0, 1fr); }
+  .venue-layout-bistro.venue-page-design .venue-hero-editorial .venue-hero-copy { grid-column: 1; grid-row: 1; padding: 31px var(--venue-gutter) 27px; }
+  .venue-layout-bistro.venue-page-design .venue-hero-editorial .venue-hero-visual { grid-column: 1; grid-row: 2; min-height: 190px; aspect-ratio: 1.65; }
+  .venue-layout-bistro.venue-page-design .venue-hero-editorial .venue-cover { height: 100%; }
+  .venue-layout-bistro.venue-page-design .venue-hero-editorial h1 { margin-block: 8px; font-size: clamp(3.4rem, 13cqw, 5.65rem); }
+  .venue-hero-editorial .venue-hero-actions { margin-top: 16px; }
+  .venue-page-design .venue-visit-panel,.venue-page-design .venue-review-panel { grid-template-columns: 1fr; }
+  .venue-page-design .menu-directory { grid-template-columns: minmax(0, 1fr); gap: 16px; }
+  .venue-page-design .menu-directory .dish-categories { display: flex; flex-wrap: wrap; gap: 5px; }
+  .venue-page-design .menu-directory .dish-categories button { min-height: 40px; padding: 5px 8px; }
+  .venue-page-design .menu-directory .menu-directory-controls { gap: 7px; }
+  .venue-page-design .menu-directory .dish-filter-row:has(.dish-filter) { grid-template-columns: minmax(0, 1fr) minmax(100px, 146px); }
+}
+@media (max-width: 660px) {
+  .table-menu-main .menu-directory { grid-template-columns: minmax(0, 1fr); gap: 16px; }
+  .table-menu-main .menu-directory .dish-categories { display: flex; }
+  .table-menu-main .menu-directory .dish-filter-row:has(.dish-filter) { grid-template-columns: minmax(0, 1fr) minmax(100px, 146px); }
+  .preview-toolbar-leading > span,.preview-look span,.preview-devices { display: none; }
+  .preview-toolbar-controls { gap: 6px; }
+  .preview-toolbar .button { padding-inline: 9px; }
+  .preview-viewport-phone { max-width: none; margin: 0; border: 0; }
+}
+
+.platform-example-links { display: flex; flex-wrap: wrap; gap: 12px 23px; }
+.draft-menu-editor-title { display: flex; align-items: center; justify-content: space-between; gap: 10px; }
+.draft-menu-editor-title p { color: var(--subtle); font-size: .86rem; }
+.draft-menu-items { list-style: none; margin: 3px 0; padding: 0; max-height: 275px; overflow: auto; border-block: 1px solid #e0e4dc; }
+.draft-menu-items li + li { border-top: 1px solid #e0e4dc; }
+.draft-menu-items button { width: 100%; color: var(--ink); border: 0; background: none; padding: 9px 6px; min-height: 44px; display: flex; align-items: center; justify-content: space-between; gap: 9px; text-align: start; font-size: .91rem; }
+.draft-menu-items button:hover { background: #eef1e9; }
+.draft-menu-items button small { display: block; margin-top: 2px; color: var(--subtle); }
+.draft-menu-items button > span + span { white-space: nowrap; font-variant-numeric: tabular-nums; }
+.draft-menu-fields { display: grid; gap: 9px; padding: 11px; border: 1px solid #dce1d7; border-radius: 5px; min-width: 0; }
+.draft-menu-fields legend { color: var(--ink); font-weight: 650; padding-inline: 4px; }
+.draft-menu-actions { display: flex; align-items: center; flex-wrap: wrap; gap: 7px; }
+.draft-menu-import-tools summary { font-size: .9rem; font-weight: 650; padding-block: 7px; cursor: pointer; }
+.draft-menu-import-tools[open] > :not(summary) { margin-top: 9px; }
+
+.import-placeholder {
+  min-height: 235px;
+  padding: clamp(24px, 5vw, 60px);
+  background: #f0f0e8;
+  color: #293024;
+  display: grid;
+  align-content: center;
+  justify-items: start;
+  gap: 12px;
+}
+.import-placeholder h2,.import-placeholder h3 { font: 400 clamp(2rem,5vw,3.4rem)/1 var(--serif); }
+.import-placeholder p { color: #4e594b; }
+
+.import-linked-website { margin-top: 12px; display: grid; gap: 6px; }
+.import-source-links { display: flex; flex-wrap: wrap; gap: 6px 14px; margin-block: 8px; font-size: .8rem; }
+.import-source-links a { text-decoration: underline; text-underline-offset: 3px; }
+.draft-website-evidence { border-top: 1px solid var(--page-menu-line); display: grid; gap: 28px; padding-block: 34px; }
+.draft-website-evidence h2 { font: 400 clamp(1.8rem, 5cqw, 3rem)/1.02 var(--display-font); margin: 0 0 14px; }
+.draft-website-photos { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%,155px),1fr)); gap: 9px; }
+.draft-website-photos img { width: 100%; aspect-ratio: 1.35; object-fit: cover; display: block; }
+.draft-website-evidence blockquote { margin: 0 0 10px; padding: 8px 12px; border-left: 2px solid var(--venue-accent); }
+.venue-hero-editorial figcaption a { color: inherit; text-decoration: underline; }
