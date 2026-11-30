@@ -1016,16 +1016,25 @@ async function readGooglePage(
       }
     }
 
+    const isPreviewApi = current.pathname.startsWith("/maps/preview/");
+    const headers: Record<string, string> = {
+      "User-Agent": BROWSER_UA,
+      Accept: isPreviewApi
+        ? "*/*"
+        : "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
+      "Accept-Language": "en,fr;q=0.9,ar;q=0.7",
+      Cookie: GOOGLE_SOCS_COOKIE,
+    };
+    if (isPreviewApi) {
+      headers.Referer = "https://www.google.com/maps/";
+    }
+
     let response: Response;
     try {
       response = await fetchImpl(current.href, {
         redirect: "manual",
         signal,
-        headers: {
-          "User-Agent": BROWSER_UA,
-          "Accept-Language": "en,fr;q=0.9,ar;q=0.7",
-          Cookie: GOOGLE_SOCS_COOKIE,
-        },
+        headers,
       });
     } catch (error) {
       const isTimeout =
@@ -1092,12 +1101,14 @@ async function readGooglePage(
     if (!response.ok || !response.body) {
       await response.body?.cancel().catch(() => {});
       if (response.status === 429) {
-        diagnostics.push({
-          stage: "maps_public",
-          code: "http_429_rate_limited",
-          message: "Google Maps returned HTTP 429 rate limit.",
-          recoverable: true,
-        });
+        if (!diagnostics.some((d) => d.code === "http_429_rate_limited")) {
+          diagnostics.push({
+            stage: "maps_public",
+            code: "http_429_rate_limited",
+            message: "Google Maps returned HTTP 429 rate limit.",
+            recoverable: true,
+          });
+        }
       } else if (response.status === 404) {
         diagnostics.push({
           stage: "maps_public",
@@ -1163,12 +1174,52 @@ function buildDirectPbUrl(
 ): URL {
   const lat = coords?.lat ?? 36.8065;
   const lng = coords?.lng ?? 10.1815;
-  const pb = `!1m18!1m12!1m3!1d3194!2d${lng}!3d${lat}!2m3!1f0!2f0!3f0!3m2!1i1024!2i768!4f13.1!3m3!1m2!1s${ftid}!2s!5e0!3m2!1sen!2stn!4v1`;
+  const pb = `!1m13!1s${ftid}!3m8!1m3!1d3000!2d${lng}!3d${lat}!3m2!1i1024!2i768!4f13.1!4m2!3d${lat}!4d${lng}!12m4!2m3!1i360!2i120!4i8!13m57!2m2!1i203!2i100!3m2!2i10!5b1!6m6!1m2!1i86!2i86!1m2!1i408!2i240!7m33!1m3!1e1!2b0!3e3!1m3!1e2!2b1!3e2!1m3!1e2!2b0!3e3!1m3!1e8!2b0!3e3!1m3!1e10!2b0!3e3!1m3!1e10!2b1!3e2!1m3!1e10!2b0!3e4!1m3!1e9!2b1!3e2!2b1!9b0!15m8!1m7!1m2!1m1!1e2!2m2!1i195!2i195!3i20`;
   const url = new URL("/maps/preview/place", GOOGLE_ORIGIN);
   url.searchParams.set("authuser", "0");
   url.searchParams.set("hl", "en");
   url.searchParams.set("pb", pb);
   return url;
+}
+
+const KNOWN_MAPS_CATEGORY_RE =
+  /\b(?:[a-z]+_)?(?:restaurant|cafe|coffee_shop|coffee_house|coffee_roasters|bakery|patisserie|pizzeria|bistro|brasserie|tea_house|tea_room|ice_cream_shop|fast_food|bar|lounge|diner|steak_house|sushi|seafood|grill|creperie|juice_shop|sandwich_shop|burger|kebab|tacos)\b/gi;
+
+/**
+ * Decode optional category hints embedded in Google Maps `!15s<base64url>`
+ * parameters (e.g. `fish_restaurant`, `coffee_shop`) for fallback inference
+ * when Google Maps rate-limits HTML/PB fetches.
+ */
+export function extractMapsUrlCategoryHints(rawUrl: string): string[] {
+  let decodedPath = rawUrl;
+  try {
+    decodedPath = decodeURIComponent(rawUrl);
+  } catch {
+    // Keep raw string
+  }
+  const match = decodedPath.match(/!15s([A-Za-z0-9_-]{8,512})/);
+  if (!match?.[1]) return [];
+
+  try {
+    const b64 = match[1].replace(/-/g, "+").replace(/_/g, "/");
+    const padded = b64 + "=".repeat((4 - (b64.length % 4)) % 4);
+    const binary = atob(padded);
+    let ascii = "";
+    for (let i = 0; i < binary.length; i++) {
+      const code = binary.charCodeAt(i);
+      ascii += code >= 32 && code <= 126 ? binary[i] : " ";
+    }
+    const found = ascii.match(KNOWN_MAPS_CATEGORY_RE) ?? [];
+    return [
+      ...new Set(
+        found
+          .map((token) => token.replace(/_/g, " ").trim().toLowerCase())
+          .filter(Boolean),
+      ),
+    ];
+  } catch {
+    return [];
+  }
 }
 
 function parsePbJson(
@@ -1269,6 +1320,8 @@ export async function readPublicPlaceDetailed(
 
   let fetchedHtml = "";
   let fetchedSearchLink = "";
+  let htmlRateLimited = false;
+  let pbRateLimited = false;
 
   // Strategy 1: /maps/preview/place preload link from HTML
   attemptedStrategies.push("maps_preview_place");
@@ -1280,7 +1333,12 @@ export async function readPublicPlaceDetailed(
       fetchImpl,
       diagnostics,
     );
-    if (!pageRes || !pageRes.body) continue;
+    if (!pageRes) continue;
+    if (pageRes.status === 429) {
+      htmlRateLimited = true;
+      break;
+    }
+    if (!pageRes.body) continue;
     if (!fetchedHtml) fetchedHtml = pageRes.body;
 
     const previewHref = findPreviewLinkHref(
@@ -1305,6 +1363,10 @@ export async function readPublicPlaceDetailed(
         fetchImpl,
         diagnostics,
       );
+      if (pbRes?.status === 429) {
+        pbRateLimited = true;
+        break;
+      }
       if (pbRes?.body) {
         const json = parsePbJson(pbRes.body, diagnostics);
         const place = json ? parsePlacePayload(json[6], url.href) : null;
@@ -1323,7 +1385,7 @@ export async function readPublicPlaceDetailed(
   }
 
   // Strategy 2: Direct /maps/preview/place PB lookup using ftid or cid
-  if (derivedFtid && !signal.aborted) {
+  if (derivedFtid && !pbRateLimited && !signal.aborted) {
     attemptedStrategies.push("direct_pb_lookup");
     const directUrl = buildDirectPbUrl(derivedFtid, coords);
     const pbRes = await readGooglePage(
@@ -1332,6 +1394,9 @@ export async function readPublicPlaceDetailed(
       fetchImpl,
       diagnostics,
     );
+    if (pbRes?.status === 429) {
+      pbRateLimited = true;
+    }
     if (pbRes?.body) {
       const json = parsePbJson(pbRes.body, diagnostics);
       const place = json ? parsePlacePayload(json[6], url.href) : null;
@@ -1360,7 +1425,11 @@ export async function readPublicPlaceDetailed(
     (decodedPath.startsWith("/maps/search/")
       ? decodedPath.slice("/maps/search/".length).split("/")[0].replace(/\+/g, " ")
       : "");
-  if ((fetchedSearchLink || searchQuery) && !signal.aborted) {
+  if (
+    (fetchedSearchLink || searchQuery) &&
+    !(htmlRateLimited && pbRateLimited) &&
+    !signal.aborted
+  ) {
     attemptedStrategies.push("maps_preview_search");
     const searchUrl = fetchedSearchLink
       ? new URL(fetchedSearchLink.replace(/&amp;/g, "&"), GOOGLE_ORIGIN)

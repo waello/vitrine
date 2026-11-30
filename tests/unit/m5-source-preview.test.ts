@@ -79,6 +79,7 @@ vi.mock("node:dns", () => ({
 }));
 
 import { POST } from "../../app/api/source-preview/route";
+import { resetFetcherState } from "../../lib/vitrine-fetcher";
 
 function initTestDb(): DatabaseSync {
   const db = new DatabaseSync(":memory:");
@@ -118,10 +119,12 @@ describe("M5 POST /api/source-preview", () => {
   const originalFetch = globalThis.fetch;
 
   beforeEach(() => {
+    resetFetcherState();
     activeSqlite = initTestDb();
   });
 
   afterEach(() => {
+    resetFetcherState();
     globalThis.fetch = originalFetch;
     if (activeSqlite) {
       activeSqlite.close();
@@ -380,5 +383,116 @@ describe("M5 POST /api/source-preview", () => {
     expect(data.venue?.menu.some((m) => /Thé aux pignons/i.test(m.name))).toBe(true);
     expect(data.instagram?.handle).toBe("cafeelalitunis");
     expect(data.attemptedStrategies.length).toBeGreaterThan(0);
+  });
+
+  it("recovers from Google Maps HTTP 429 via OpenStreetMap and preserves resolved short link even on total failure", async () => {
+    const yabonCanonical =
+      "https://www.google.com/maps/place/YaBon/@36.8843079,10.3213435,16z/data=!4m7!3m6!1s0x12e2b48d49f87673:0x5e2b3058dcbbc35c!8m2!3d36.8802852!4d10.3277684";
+
+    // Case A: Google Maps returns 429, Nominatim returns YaBon -> full recovery
+    globalThis.fetch = vi.fn(async (input: RequestInfo | URL) => {
+      const url = typeof input === "string" ? input : input.toString();
+      if (url.includes("maps.app.goo.gl/scEfu9xRiUREznGB6")) {
+        return new Response(null, {
+          status: 302,
+          headers: { location: yabonCanonical },
+        });
+      }
+      if (url.includes("google.com/maps")) {
+        return new Response("Rate Limited", { status: 429 });
+      }
+      if (url.includes("nominatim.openstreetmap.org/search")) {
+        return new Response(
+          JSON.stringify([
+            {
+              name: "Yabon",
+              lat: "36.8802648",
+              lon: "10.3277505",
+              type: "restaurant",
+              address: {
+                road: "Rue du 2 Mars 1934",
+                residential: "La Marsa",
+                city: "Tunis",
+                postcode: "2070",
+                country: "Tunisie",
+              },
+              extratags: {
+                phone: "+216 98 345 160",
+                website: "https://www.facebook.com/YABON.LaMarsa/",
+              },
+            },
+          ]),
+          { status: 200, headers: { "content-type": "application/json" } },
+        );
+      }
+      return new Response("Not Found", { status: 404 });
+    }) as unknown as typeof fetch;
+
+    const okRes = await POST(
+      makeRequest({ source: "https://maps.app.goo.gl/scEfu9xRiUREznGB6" }),
+    );
+    expect(okRes.status).toBe(200);
+    const okData = (await okRes.json()) as {
+      ok: boolean;
+      preview: { url: string; name: string; short: boolean };
+      venue: { name: string; phone?: string; city?: string; address?: string } | null;
+      websiteError?: string;
+      attemptedStrategies: string[];
+    };
+    expect(okData.ok).toBe(true);
+    expect(okData.preview.short).toBe(false);
+    expect(okData.venue?.name).toBe("YaBon");
+    expect(okData.venue?.phone).toBe("+21698345160");
+    expect(okData.venue?.city).toBe("La Marsa");
+    expect(okData.attemptedStrategies).toContain("osm_nominatim_lookup");
+    expect(okData.websiteError).toMatch(/OpenStreetMap/i);
+
+    // Case A2: Second identical request hits D1 cache with ZERO outbound fetches
+    const zeroFetchSpy = vi.fn();
+    globalThis.fetch = zeroFetchSpy as unknown as typeof fetch;
+    const cachedRes = await POST(
+      makeRequest({ source: "https://maps.app.goo.gl/scEfu9xRiUREznGB6" }),
+    );
+    expect(cachedRes.status).toBe(200);
+    const cachedData = (await cachedRes.json()) as {
+      ok: boolean;
+      cached?: boolean;
+      venue: { name: string } | null;
+      attemptedStrategies: string[];
+    };
+    expect(cachedData.ok).toBe(true);
+    expect(cachedData.cached).toBe(true);
+    expect(cachedData.venue?.name).toBe("YaBon");
+    expect(cachedData.attemptedStrategies).toContain("d1_cache");
+    expect(zeroFetchSpy).not.toHaveBeenCalled();
+
+    // Case B: forceRefresh when BOTH Google Maps and Nominatim return 429 -> resolved short link name/URL still preserved
+    globalThis.fetch = vi.fn(async (input: RequestInfo | URL) => {
+      const url = typeof input === "string" ? input : input.toString();
+      if (url.includes("maps.app.goo.gl/scEfu9xRiUREznGB6")) {
+        return new Response(null, {
+          status: 302,
+          headers: { location: yabonCanonical },
+        });
+      }
+      return new Response("Rate Limited", { status: 429 });
+    }) as unknown as typeof fetch;
+
+    const failRes = await POST(
+      makeRequest({
+        source: "https://maps.app.goo.gl/scEfu9xRiUREznGB6",
+        forceRefresh: true,
+      }),
+    );
+    expect(failRes.status).toBe(200);
+    const failData = (await failRes.json()) as {
+      ok: boolean;
+      preview: { url: string; name: string; short: boolean };
+      venue: null;
+    };
+    expect(failData.ok).toBe(false);
+    expect(failData.preview.short).toBe(false);
+    expect(failData.preview.name).toBe("YaBon");
+    expect(failData.preview.url).toContain("/maps/place/YaBon/");
   });
 });

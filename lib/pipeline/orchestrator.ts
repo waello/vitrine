@@ -186,14 +186,17 @@ function collectSecretTokens(opts?: TransportOptions): string[] {
     opts?.igSessionId,
     opts?.visionApiKey,
     opts?.googlePlacesApiKey,
+    opts?.sidecarToken,
     env?.VITRINE_IG_SESSIONID,
     env?.GOOGLE_PLACES_API_KEY,
+    env?.VITRINE_SIDECAR_TOKEN,
     env?.GEMINI_API_KEY,
     env?.OPENAI_API_KEY,
     env?.ANTHROPIC_API_KEY,
     ...collectUrlSecrets(opts?.socialProxyUrl),
     ...collectUrlSecrets(env?.VITRINE_SOCIAL_PROXY_URL),
     ...collectUrlSecrets(opts?.sidecarUrl),
+    ...(opts?.sidecarUrls ?? []).flatMap((u) => collectUrlSecrets(u)),
   ];
   return uniqueStrings(rawTokens)
     .filter((token) => token.length >= 4)

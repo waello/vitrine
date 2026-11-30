@@ -8,12 +8,22 @@ import type {
 } from "../../../lib/schema/venue-ingestion";
 import { computeDedupeKeys, mergeVenues } from "../../../lib/tunisia/dedupe";
 import { checkOrigin, database } from "../../../lib/vitrine-db";
+import { createResilientFetch } from "../../../lib/vitrine-fetcher";
 import { findPublicListing } from "../../../lib/vitrine-listing";
 import type { ProfilePreview, PublicListing } from "../../../lib/vitrine-listing-data";
 import type { MapsEvidence } from "../../../lib/vitrine-maps-data";
 import type { MenuDraftRow } from "../../../lib/vitrine-menu-import";
 import { inspectSource, type SourcePreview } from "../../../lib/vitrine-source";
-import { assertSafePublicUrl } from "../../../lib/vitrine-source-resolve";
+import {
+  readSourcePreviewCache,
+  writeSourcePreviewCache,
+  type D1Like,
+} from "../../../lib/vitrine-source-cache";
+import {
+  assertSafePublicUrl,
+  resolveSourceUrlWithDiagnostics,
+} from "../../../lib/vitrine-source-resolve";
+import { parseSidecarUrls } from "../../../lib/vitrine-swarm";
 import type { WebsiteImport } from "../../../lib/vitrine-website-data";
 import {
   isPrivateOrBlockedHost,
@@ -265,18 +275,26 @@ function buildLegacyProjections(
       primaryDiag?.message ||
       "Could not extract business details from this link.";
   } else if (venue.menu.length === 0) {
-    const actionableDiag = diagnostics.find((d) =>
-      [
-        "instagram_auth_wall",
-        "tiktok_challenge",
-        "robots_disallowed",
-        "pdf_parse_failed",
-        "not_found",
-        "timeout",
-        "vision_timeout",
-        "rate_limited",
-      ].includes(d.code),
-    );
+    const actionableDiag =
+      diagnostics.find((d) =>
+        [
+          "maps_rate_limited_osm_fallback",
+          "maps_rate_limited_overture_fallback",
+          "maps_rate_limited_partial_fallback",
+        ].includes(d.code),
+      ) ??
+      diagnostics.find((d) =>
+        [
+          "instagram_auth_wall",
+          "tiktok_challenge",
+          "robots_disallowed",
+          "pdf_parse_failed",
+          "not_found",
+          "timeout",
+          "vision_timeout",
+          "rate_limited",
+        ].includes(d.code),
+      );
     if (actionableDiag) {
       websiteError = actionableDiag.hint || actionableDiag.message;
     }
@@ -314,7 +332,7 @@ export async function POST(request: Request) {
     return json({ error: "That link is too long." }, 413);
   }
 
-  let body: { source?: unknown; website?: unknown } | null = null;
+  let body: { source?: unknown; website?: unknown; forceRefresh?: unknown } | null = null;
   try {
     const parsed = JSON.parse(raw) as unknown;
     if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
@@ -334,7 +352,7 @@ export async function POST(request: Request) {
         400,
       );
     }
-    body = parsed as { source?: unknown; website?: unknown };
+    body = parsed as { source?: unknown; website?: unknown; forceRefresh?: unknown };
   } catch {
     return json(
       {
@@ -590,9 +608,69 @@ export async function POST(request: Request) {
     );
   }
 
+  const forceRefresh = body.forceRefresh === true;
+  const cacheDb = env.DB ? (database() as unknown as D1Like) : undefined;
+  const cacheExtraKeys: string[] = [];
+  if (!suppliedWebsite) {
+    if (input.placeId) {
+      cacheExtraKeys.push(
+        createHash("sha256").update(`place_id:${input.placeId}`).digest("hex"),
+      );
+    }
+    if (input.featureId) {
+      cacheExtraKeys.push(
+        createHash("sha256")
+          .update(`feature_id:${input.featureId.toLowerCase()}`)
+          .digest("hex"),
+      );
+    }
+  }
+
+  if (!forceRefresh && cacheDb) {
+    const cached = await readSourcePreviewCache(
+      cacheDb,
+      input.url,
+      suppliedWebsite?.href ?? null,
+      cacheExtraKeys,
+    );
+    if (cached) {
+      const resolvedPreview = buildResolvedPreview(input, cached.venue);
+      const listing = findPublicListing(resolvedPreview);
+      const legacy = buildLegacyProjections(
+        resolvedPreview,
+        cached.venue,
+        listing,
+        cached.diagnostics,
+      );
+      return json({
+        ok: true,
+        cached: true,
+        source: resolvedPreview,
+        preview: resolvedPreview,
+        venue: cached.venue,
+        diagnostics: cached.diagnostics,
+        attemptedStrategies: Array.from(
+          new Set(["d1_cache", ...cached.attemptedStrategies]),
+        ),
+        durationMs: 0,
+        ...legacy,
+      });
+    }
+  }
+
+  const resilientFetch = createResilientFetch(globalThis.fetch, {
+    isolated: forceRefresh,
+  });
+
   const transportOpts: TransportOptions = {
+    fetch: resilientFetch,
     sidecarFetcher: toSidecarFetcher(env.CUSTOMER_HTTP_MAPS_IMPORT),
     sidecarUrl: readRuntimeEnv("VITRINE_SIDECAR_URL"),
+    sidecarUrls: parseSidecarUrls(
+      readRuntimeEnv("VITRINE_SIDECAR_URL"),
+      readRuntimeEnv("VITRINE_SIDECAR_URLS"),
+    ),
+    sidecarToken: readRuntimeEnv("VITRINE_SIDECAR_TOKEN"),
     igSessionId: readRuntimeEnv("VITRINE_IG_SESSIONID"),
     socialProxyUrl: readRuntimeEnv("VITRINE_SOCIAL_PROXY_URL"),
     googlePlacesApiKey: readRuntimeEnv("GOOGLE_PLACES_API_KEY"),
@@ -667,7 +745,37 @@ export async function POST(request: Request) {
     }
   }
 
-  const resolvedPreview = buildResolvedPreview(input, venue);
+  const attemptedStrategies = Array.from(strategiesSet);
+
+  if (venue && cacheDb) {
+    await writeSourcePreviewCache(
+      cacheDb,
+      input.url,
+      suppliedWebsite?.href ?? null,
+      {
+        venue,
+        diagnostics,
+        attemptedStrategies,
+      },
+    );
+  }
+
+  let basePreview = input;
+  if (!venue && input.short) {
+    try {
+      const resolved = await resolveSourceUrlWithDiagnostics(input, {
+        fetch: resilientFetch,
+        timeoutMs: 6_000,
+      });
+      if (!resolved.preview.short) {
+        basePreview = resolved.preview;
+      }
+    } catch {
+      // Keep original input preview
+    }
+  }
+
+  const resolvedPreview = buildResolvedPreview(basePreview, venue);
   const listing = findPublicListing(resolvedPreview);
   const legacy = buildLegacyProjections(
     resolvedPreview,
@@ -682,7 +790,7 @@ export async function POST(request: Request) {
     preview: resolvedPreview,
     venue,
     diagnostics,
-    attemptedStrategies: Array.from(strategiesSet),
+    attemptedStrategies,
     durationMs,
     ...legacy,
   });

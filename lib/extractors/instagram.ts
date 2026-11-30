@@ -19,6 +19,7 @@ import {
 } from "../tunisia/normalize";
 import { findPublicListing } from "../vitrine-listing";
 import { classifyDestinationUrl, inferVenueKind } from "../vitrine-maps-public";
+import { callSidecarSwarm, hasConfiguredSidecar } from "../vitrine-swarm";
 import {
   extractVariablePriceText,
   isMenuSectionHeading,
@@ -914,56 +915,32 @@ async function trySidecarRender(
   opts?: TransportOptions,
   secrets: readonly string[] = [],
 ): Promise<{ html: string; diagnostics: ExtractionDiagnostic[] } | null> {
-  const fetcher = opts?.sidecarFetcher;
-  const sidecarUrl = opts?.sidecarUrl?.trim();
-  if (!fetcher && !sidecarUrl) return null;
+  if (!hasConfiguredSidecar(undefined, opts)) return null;
 
-  const endpoint = fetcher
-    ? "https://maps-import.invalid/render-page"
-    : `${sidecarUrl!.replace(/\/+$/, "")}/render-page`;
-  const effectiveSecrets = [endpoint, ...secrets].sort((a, b) => b.length - a.length);
-  const fetchFn = fetcher
-    ? (input: string, init: RequestInit) => fetcher.fetch(input, init)
-    : (opts?.fetch ?? globalThis.fetch);
-
-  const diagnostics: ExtractionDiagnostic[] = [];
-  try {
-    const res = await fetchFn(endpoint, {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({
-        url: targetUrl,
-        timeoutMs: Math.min(remainingTimeoutMs(deadlineAt), 15_000),
-      }),
-      signal: AbortSignal.timeout(remainingTimeoutMs(deadlineAt)),
-    });
-    if (!res.ok) {
-      await res.body?.cancel().catch(() => {});
-      diagnostics.push({
-        stage: "instagram_sidecar",
-        code: `sidecar_http_${res.status}`,
-        message: `Sidecar /render-page returned HTTP ${res.status}.`,
-        recoverable: true,
-      });
-      return { html: "", diagnostics };
-    }
-    const payload = (await res.json()) as { html?: string };
-    return {
-      html: typeof payload?.html === "string" ? payload.html : "",
-      diagnostics,
-    };
-  } catch (error) {
-    diagnostics.push({
-      stage: "instagram_sidecar",
-      code: "sidecar_render_failed",
-      message:
-        error instanceof Error && error.message
-          ? redactSecrets(error.message, effectiveSecrets).slice(0, 300)
-          : "Sidecar render failed.",
-      recoverable: true,
-    });
-    return { html: "", diagnostics };
-  }
+  const remMs = remainingTimeoutMs(deadlineAt);
+  const swarmRes = await callSidecarSwarm<{ html?: string }>(
+    "/render-page",
+    { url: targetUrl, timeoutMs: Math.min(remMs, 15_000) },
+    AbortSignal.timeout(remMs),
+    opts,
+    undefined,
+    "instagram_sidecar",
+  );
+  const diagnostics: ExtractionDiagnostic[] = swarmRes.diagnostics.map((d) => ({
+    ...d,
+    code:
+      d.code === "sidecar_unavailable" || d.code === "sidecar_timeout"
+        ? "sidecar_render_failed"
+        : d.code,
+    message: redactSecrets(d.message, secrets).slice(0, 300),
+  }));
+  return {
+    html:
+      swarmRes.ok && typeof swarmRes.data?.html === "string"
+        ? swarmRes.data.html
+        : "",
+    diagnostics,
+  };
 }
 
 function buildInstagramVenue(params: {
@@ -1732,7 +1709,7 @@ export async function extractInstagramLink(
     }
 
     // Optional sidecar fallback if walled and sidecar configured
-    if (sawAuthWall && (opts?.sidecarFetcher || opts?.sidecarUrl) && Date.now() < deadlineAt) {
+    if (sawAuthWall && hasConfiguredSidecar(undefined, opts) && Date.now() < deadlineAt) {
       attemptedStrategies.push("instagram_sidecar_render");
       const sidecarRes = await trySidecarRender(profileUrl, deadlineAt, opts, secrets);
       if (sidecarRes) {

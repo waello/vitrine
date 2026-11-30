@@ -73,6 +73,14 @@ const DIAGNOSTIC_HINTS: Record<string, string> = {
     "Photo OCR runs in your browser or batch CLI — upload a menu photo below to scan it directly.",
   pdf_parse_failed:
     "The menu PDF could not be read automatically. Upload a clear screenshot or paste the dishes below.",
+  http_429_rate_limited:
+    "Google Maps temporarily rate-limited automated lookups from this server. Paste your official website, Instagram/TikTok link, or upload a menu photo below — or enter your details manually.",
+  maps_rate_limited_osm_fallback:
+    "Google Maps rate-limited this server, so business details were imported from OpenStreetMap. Add your website, Instagram, or a menu photo to import your menu.",
+  maps_rate_limited_overture_fallback:
+    "Google Maps rate-limited this server, so business details were matched from the Overture Maps directory.",
+  maps_rate_limited_partial_fallback:
+    "Google Maps rate-limited this server, so basic name and location were read from the link. Add your phone, website, or menu photo below.",
 };
 
 function humanizeDiagnostic(diag: ExtractionDiagnostic): string {

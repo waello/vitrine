@@ -8,6 +8,8 @@ import {
   validateDiscoveryKind,
 } from "../../../lib/pipeline/discovery";
 import { extractSource } from "../../../lib/pipeline/orchestrator";
+import { createResilientFetch } from "../../../lib/vitrine-fetcher";
+import { parseSidecarUrls } from "../../../lib/vitrine-swarm";
 import {
   createImportJob,
   ensureSchema,
@@ -119,8 +121,14 @@ function toSidecarFetcher(
 
 function buildTransportOptions(): TransportOptions {
   return {
+    fetch: createResilientFetch(globalThis.fetch),
     sidecarFetcher: toSidecarFetcher(env.CUSTOMER_HTTP_MAPS_IMPORT),
     sidecarUrl: readRuntimeEnv("VITRINE_SIDECAR_URL"),
+    sidecarUrls: parseSidecarUrls(
+      readRuntimeEnv("VITRINE_SIDECAR_URL"),
+      readRuntimeEnv("VITRINE_SIDECAR_URLS"),
+    ),
+    sidecarToken: readRuntimeEnv("VITRINE_SIDECAR_TOKEN"),
     igSessionId: readRuntimeEnv("VITRINE_IG_SESSIONID"),
     socialProxyUrl: readRuntimeEnv("VITRINE_SOCIAL_PROXY_URL"),
     googlePlacesApiKey: readRuntimeEnv("GOOGLE_PLACES_API_KEY"),

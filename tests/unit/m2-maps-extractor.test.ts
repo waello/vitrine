@@ -3,6 +3,7 @@ import { GET as mapsPhotoGet } from "@/app/api/maps-photo/route";
 import { extractMapsLink } from "@/lib/extractors/maps";
 import {
   extractAppInitState,
+  extractMapsUrlCategoryHints,
   extractOgFallback,
   parseOpeningHours,
   parsePlacePayload,
@@ -834,5 +835,180 @@ describe("M2 Multi-Strategy Google Maps Extractor & Photo Proxy", () => {
     );
     expect(linkRes.place).toBeNull();
     expect(performance.now() - tLink).toBeLessThan(100);
+  });
+
+  it("recovers from Google Maps HTTP 429 via OpenStreetMap Nominatim POI, reverse geocode, Photon, and Overture index fallbacks", async () => {
+    const yabonCanonical =
+      "https://www.google.com/maps/place/YaBon/@36.8843079,10.3213435,16z/data=!4m7!3m6!1s0x12e2b48d49f87673:0x5e2b3058dcbbc35c!8m2!3d36.8802852!4d10.3277684!15sCgtSZXN0YXVyYW50c1oNIgtyZXN0YXVyYW50c5IBD2Zpc2hfcmVzdGF1cmFudJoBJENoZERTVWhOTUc5blMwVkpRMEZuU1VRMU4wcHBMV3RuUlJBQuABAPoBBAgAEEY!16s%2Fg%2F11cp5v_vmr";
+
+    // !15s category hint decoder
+    expect(extractMapsUrlCategoryHints(yabonCanonical)).toContain("fish restaurant");
+
+    // 1. Short link -> 302 -> Google Maps 429 -> OSM Nominatim POI match (YaBon, La Marsa)
+    let googleFetches = 0;
+    const osmPoiRes = await extractMapsLink(
+      "https://maps.app.goo.gl/scEfu9xRiUREznGB6",
+      {
+        resolveDns: async () => ["93.184.216.34"],
+        fetch: async (input) => {
+          const u = String(input);
+          if (u.includes("maps.app.goo.gl/scEfu9xRiUREznGB6")) {
+            return new Response(null, {
+              status: 302,
+              headers: { location: yabonCanonical },
+            });
+          }
+          if (u.includes("google.com/maps")) {
+            googleFetches++;
+            return new Response("Too Many Requests", { status: 429 });
+          }
+          if (u.includes("nominatim.openstreetmap.org/search")) {
+            return new Response(
+              JSON.stringify([
+                {
+                  name: "Yabon",
+                  lat: "36.8802648",
+                  lon: "10.3277505",
+                  category: "amenity",
+                  type: "restaurant",
+                  display_name: "Yabon, Rue du 2 Mars 1934, La Marsa, Tunis, 2070, Tunisie",
+                  address: {
+                    amenity: "Yabon",
+                    road: "Rue du 2 Mars 1934",
+                    residential: "La Marsa",
+                    city: "Tunis",
+                    postcode: "2070",
+                    country: "Tunisie",
+                  },
+                  extratags: {
+                    phone: "+216 98 345 160",
+                    cuisine: "greek",
+                    website: "https://www.facebook.com/YABON.LaMarsa/",
+                    opening_hours: "Mo-Su 12:00-23:00",
+                  },
+                },
+              ]),
+              { status: 200, headers: { "content-type": "application/json" } },
+            );
+          }
+          return new Response("Not Found", { status: 404 });
+        },
+      },
+    );
+
+    expect(osmPoiRes.ok).toBe(true);
+    // Stops hammering www.google.com after 429 (1 HTML + 1 direct PB, never extra /maps?cid= HTML retry)
+    expect(googleFetches).toBeLessThanOrEqual(2);
+    expect(osmPoiRes.attemptedStrategies).toContain("osm_nominatim_lookup");
+    expect(osmPoiRes.venue?.name).toBe("YaBon");
+    expect(osmPoiRes.venue?.address).toContain("Rue du 2 Mars 1934");
+    expect(osmPoiRes.venue?.phone).toBe("+21698345160");
+    expect(osmPoiRes.venue?.governorate).toBe("Tunis");
+    expect(osmPoiRes.venue?.city).toBe("La Marsa");
+    expect(osmPoiRes.venue?.socialLinks.facebook).toBe(
+      "https://www.facebook.com/YABON.LaMarsa/",
+    );
+    expect(osmPoiRes.venue?.hours?.length).toBe(7);
+    expect(
+      osmPoiRes.diagnostics.some((d) => d.code === "maps_rate_limited_osm_fallback"),
+    ).toBe(true);
+
+    // 2. Google Maps 429 -> Nominatim search empty -> Nominatim reverse geocode (no neighbor shop contamination!)
+    const osmRevRes = await extractMapsLink(
+      "https://www.google.com/maps/place/Nouveau+Caf%C3%A9/@36.8802852,10.3277684,17z/data=!4m2!3m1!1s0x12e2b48d49f87673:0x1111111111111111",
+      {
+        resolveDns: async () => ["93.184.216.34"],
+        fetch: async (input) => {
+          const u = String(input);
+          if (u.includes("google.com/maps")) {
+            return new Response("Too Many Requests", { status: 429 });
+          }
+          if (u.includes("nominatim.openstreetmap.org/search")) {
+            return new Response("[]", {
+              status: 200,
+              headers: { "content-type": "application/json" },
+            });
+          }
+          if (u.includes("nominatim.openstreetmap.org/reverse")) {
+            return new Response(
+              JSON.stringify({
+                address: {
+                  shop: "Neighboring Shop",
+                  house_number: "4",
+                  road: "Rue du 2 Mars 1934",
+                  residential: "La Marsa",
+                  city: "Tunis",
+                  postcode: "2070",
+                  country: "Tunisie",
+                },
+              }),
+              { status: 200, headers: { "content-type": "application/json" } },
+            );
+          }
+          return new Response("Not Found", { status: 404 });
+        },
+      },
+    );
+    expect(osmRevRes.ok).toBe(true);
+    expect(osmRevRes.attemptedStrategies).toContain("osm_nominatim_reverse");
+    expect(osmRevRes.venue?.name).toBe("Nouveau Café");
+    expect(osmRevRes.venue?.kind).toBe("cafe");
+    expect(osmRevRes.venue?.address).toBe("Rue du 2 Mars 1934, La Marsa, Tunis, 2070, Tunisie");
+    expect(osmRevRes.venue?.address).not.toContain("Neighboring Shop");
+    expect(osmRevRes.venue?.city).toBe("La Marsa");
+
+    // 3. Google Maps 429 -> Bundled Overture Maps index match (Dar Slah, Medina de Tunis)
+    const overtureRes = await extractMapsLink(
+      "https://www.google.com/maps/place/Dar+Slah/@36.798592,10.171077,17z/data=!4m2!3m1!1s0x12fd347500000001:0x2222222222222222",
+      {
+        resolveDns: async () => ["93.184.216.34"],
+        fetch: async () => new Response("Too Many Requests", { status: 429 }),
+      },
+    );
+    expect(overtureRes.ok).toBe(true);
+    expect(overtureRes.attemptedStrategies).toContain("overture_place_index");
+    expect(overtureRes.venue?.name).toBe("Dar Slah");
+    expect(overtureRes.venue?.phone).toBe("+21658261026");
+    expect(overtureRes.venue?.socialLinks.website).toBe("https://darslah.tn/");
+
+    // 4. Google Maps 429 + Nominatim 503 -> Photon fallback
+    const photonRes = await extractMapsLink(yabonCanonical, {
+      resolveDns: async () => ["93.184.216.34"],
+      fetch: async (input) => {
+        const u = String(input);
+        if (u.includes("google.com/maps")) {
+          return new Response("Too Many Requests", { status: 429 });
+        }
+        if (u.includes("nominatim.openstreetmap.org")) {
+          return new Response("Service Unavailable", { status: 503 });
+        }
+        if (u.includes("photon.komoot.io/api")) {
+          return new Response(
+            JSON.stringify({
+              features: [
+                {
+                  geometry: { coordinates: [10.3277505, 36.8802648] },
+                  properties: {
+                    name: "Yabon",
+                    osm_value: "restaurant",
+                    street: "Rue du 2 Mars 1934",
+                    district: "La Marsa Plage",
+                    city: "Tunis",
+                    postcode: "2070",
+                    country: "Tunisie",
+                  },
+                },
+              ],
+            }),
+            { status: 200, headers: { "content-type": "application/json" } },
+          );
+        }
+        return new Response("Not Found", { status: 404 });
+      },
+    });
+    expect(photonRes.ok).toBe(true);
+    expect(photonRes.attemptedStrategies).toContain("photon_geocoder_lookup");
+    expect(photonRes.venue?.name).toBe("YaBon");
+    expect(photonRes.venue?.address).toContain("Rue du 2 Mars 1934");
   });
 });

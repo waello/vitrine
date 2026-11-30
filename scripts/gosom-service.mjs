@@ -1,4 +1,5 @@
 import { spawn } from "node:child_process";
+import { timingSafeEqual } from "node:crypto";
 import { promises as dns } from "node:dns";
 import { mkdtemp, rm, writeFile } from "node:fs/promises";
 import { createServer } from "node:http";
@@ -12,6 +13,7 @@ import {
   readMapsMenuLinks,
   renderPageDom,
 } from "./gosom-menu-links.mjs";
+import { fastLookupMapsPlace, ProxyPool } from "./vitrine-fast-pb.mjs";
 
 const LOCAL_OR_BLOCKED_HOST_RE =
   /(?:^|\.)(?:localhost|local|internal|test|invalid|example|onion|arpa|home\.arpa|localdomain|metadata\.google\.internal)$/i;
@@ -294,25 +296,84 @@ async function readStorefront(request, response) {
   }
 }
 
+function isAuthorized(request, authToken) {
+  if (!authToken) return true;
+  const header = request.headers.authorization;
+  if (typeof header !== "string" || !header.startsWith("Bearer ")) return false;
+  const provided = Buffer.from(header.slice("Bearer ".length).trim(), "utf8");
+  const expected = Buffer.from(authToken, "utf8");
+  if (provided.length !== expected.length) return false;
+  return timingSafeEqual(provided, expected);
+}
+
 export function createSidecarServer(options = {}) {
   const gosomBinary = options.gosomBinary ?? process.env.VITRINE_GOSOM_BIN ?? "";
+  const authToken = (options.authToken ?? process.env.VITRINE_SIDECAR_TOKEN ?? "").trim();
   const capacity = Math.min(
-    8,
+    16,
     Math.max(
       1,
-      Number(options.capacity ?? process.env.VITRINE_MAPS_CONCURRENCY) || 2,
+      Number(options.capacity ?? process.env.VITRINE_MAPS_CONCURRENCY) || 4,
     ),
   );
   const readMapsFn = options.readMapsMenuLinks ?? readMapsMenuLinks;
   const renderPageFn = options.renderPageDom ?? renderPageDom;
   const resolveDnsFn = options.resolveDns;
   const statusFn = options.getPlaywrightStatus ?? getPlaywrightStatus;
+  const enableFastPb = options.enableFastPb ?? !options.readMapsMenuLinks;
+  const fastPbFn = options.fastLookupMapsPlace ?? fastLookupMapsPlace;
+  const proxyPool = new ProxyPool(options.proxyUrls ?? process.env.VITRINE_PROXY_URLS ?? "");
+  const cacheTtlMs = Number(options.cacheTtlMs ?? 30 * 60_000);
+  const maxCacheSize = Number(options.maxCacheSize ?? 500);
+  const lookupCache = new Map();
   const running = new Map();
 
+  function readCachedListing(key) {
+    const hit = lookupCache.get(key);
+    if (!hit) return null;
+    if (hit.expiresAt <= Date.now()) {
+      lookupCache.delete(key);
+      return null;
+    }
+    lookupCache.delete(key);
+    lookupCache.set(key, hit);
+    return hit.listing;
+  }
+
+  function writeCachedListing(key, listing) {
+    if (!listing || maxCacheSize <= 0) return;
+    if (lookupCache.has(key)) lookupCache.delete(key);
+    lookupCache.set(key, { listing, expiresAt: Date.now() + cacheTtlMs });
+    while (lookupCache.size > maxCacheSize) {
+      const oldest = lookupCache.keys().next().value;
+      if (oldest !== undefined) lookupCache.delete(oldest);
+      else break;
+    }
+  }
+
   async function readPlace(link, signal) {
-    const playwrightPromise = readMapsFn(link, signal).catch(() => ({
-      orders: [],
-    }));
+    // 1. Fast Direct HTTP PB Engine (~350ms, zero browser overhead, supports proxy pool)
+    const fastPromise = enableFastPb
+      ? fastPbFn(link, signal, { proxyPool }).catch(() => null)
+      : Promise.resolve(null);
+
+    // 2. Determine whether Playwright browser is available or explicitly injected
+    let shouldRunPlaywright = Boolean(options.readMapsMenuLinks);
+    if (!shouldRunPlaywright) {
+      const st = await statusFn().catch(() => ({ browserAvailable: false, playwrightAvailable: false }));
+      shouldRunPlaywright = Boolean(st.playwrightAvailable && st.browserAvailable);
+    }
+
+    const fastResult = await fastPromise;
+
+    // Fast path: if Fast HTTP PB succeeded and Playwright/Gosom aren't available, return immediately in ~350ms!
+    if (fastResult && !shouldRunPlaywright && !gosomBinary) {
+      return fastResult;
+    }
+
+    const playwrightPromise = shouldRunPlaywright
+      ? readMapsFn(link, signal).catch(() => ({ orders: [] }))
+      : Promise.resolve({ orders: [] });
 
     let gosomMatch = null;
     if (gosomBinary) {
@@ -332,9 +393,10 @@ export function createSidecarServer(options = {}) {
     }
 
     const pwResult = await playwrightPromise;
-    const name = pwResult?.name || gosomMatch?.title || "";
+    const name = fastResult?.name || pwResult?.name || gosomMatch?.title || "";
     const hasUsefulData = Boolean(
       name ||
+        fastResult ||
         pwResult?.menu ||
         (pwResult?.orders && pwResult.orders.length) ||
         (pwResult?.gallery && pwResult.gallery.length) ||
@@ -344,6 +406,8 @@ export function createSidecarServer(options = {}) {
 
     const reviewsRaw = gosomMatch?.user_reviews ?? [];
     const allPhotos = [
+      ...(fastResult?.galleryUrls ?? []),
+      ...(fastResult?.photoUrls ?? []),
       ...(pwResult?.gallery ?? []),
       ...(pwResult?.photoUrls ?? []),
       gosomMatch?.thumbnail,
@@ -353,13 +417,16 @@ export function createSidecarServer(options = {}) {
 
     const uniquePhotos = [...new Set(allPhotos)];
     const orderUrls = [
-      ...new Set([
-        ...(pwResult?.orders ?? []),
-        ...(gosomMatch?.order_online ?? []).map((entry) => entry.link),
-      ].filter(Boolean)),
+      ...new Set(
+        [
+          ...(fastResult?.orderUrls ?? []),
+          ...(pwResult?.orders ?? []),
+          ...(gosomMatch?.order_online ?? []).map((entry) => entry.link),
+        ].filter(Boolean),
+      ),
     ].slice(0, 5);
 
-    const reviews = reviewsRaw
+    const gosomReviews = reviewsRaw
       .flatMap((review) => {
         const value =
           review.text_original || review.Description || review.text_translated;
@@ -368,30 +435,49 @@ export function createSidecarServer(options = {}) {
         return [words.slice(0, 8).join(" ") + (words.length > 8 ? "…" : "")];
       })
       .slice(0, 3);
+    const reviews = [
+      ...new Set([...(fastResult?.reviews ?? []), ...gosomReviews]),
+    ].slice(0, 3);
+
+    const mergedSocialLinks = {
+      ...(pwResult?.socialLinks ?? {}),
+      ...(fastResult?.socialLinks ?? {}),
+    };
+    const mergedCategories = [
+      ...new Set([
+        ...(fastResult?.categories ?? []),
+        ...(pwResult?.categories ?? []),
+      ]),
+    ];
 
     return {
       name,
-      address: pwResult?.address || gosomMatch?.address || "",
-      phone: pwResult?.phone || gosomMatch?.phone || "",
-      website: pwResult?.website || gosomMatch?.web_site || "",
-      source: pwResult?.source || gosomMatch?.link || link.href,
-      rating: pwResult?.rating ?? gosomMatch?.review_rating ?? null,
-      reviewCount: pwResult?.reviewCount ?? gosomMatch?.review_count ?? null,
-      menuUrl: pwResult?.menu || gosomMatch?.menu?.link || undefined,
+      address: fastResult?.address || pwResult?.address || gosomMatch?.address || "",
+      phone: fastResult?.phone || pwResult?.phone || gosomMatch?.phone || "",
+      website: fastResult?.website || pwResult?.website || gosomMatch?.web_site || "",
+      source: fastResult?.source || pwResult?.source || gosomMatch?.link || link.href,
+      rating: fastResult?.rating ?? pwResult?.rating ?? gosomMatch?.review_rating ?? null,
+      reviewCount:
+        fastResult?.reviewCount ?? pwResult?.reviewCount ?? gosomMatch?.review_count ?? null,
+      menuUrl: pwResult?.menu || fastResult?.menuUrl || gosomMatch?.menu?.link || undefined,
       orderUrls,
       galleryUrls: uniquePhotos,
       photoUrls: uniquePhotos.slice(0, 5),
       reviews,
+      ...(fastResult?.placeId ? { placeId: fastResult.placeId } : {}),
+      ...(fastResult?.cid ? { cid: fastResult.cid } : {}),
+      ...(fastResult?.featureId ? { featureId: fastResult.featureId } : {}),
+      ...(fastResult?.description ? { description: fastResult.description } : {}),
+      ...(fastResult?.priceLevel ? { priceLevel: fastResult.priceLevel } : {}),
+      ...(fastResult?.hours?.length ? { hours: fastResult.hours } : {}),
       ...(pwResult?.menuItems?.length ? { menuItems: pwResult.menuItems } : {}),
-      ...(pwResult?.socialLinks && Object.keys(pwResult.socialLinks).length
-        ? { socialLinks: pwResult.socialLinks }
+      ...(Object.keys(mergedSocialLinks).length ? { socialLinks: mergedSocialLinks } : {}),
+      ...(mergedCategories.length ? { categories: mergedCategories } : {}),
+      ...(typeof (fastResult?.latitude ?? pwResult?.latitude) === "number"
+        ? { latitude: fastResult?.latitude ?? pwResult?.latitude }
         : {}),
-      ...(pwResult?.categories?.length ? { categories: pwResult.categories } : {}),
-      ...(typeof pwResult?.latitude === "number"
-        ? { latitude: pwResult.latitude }
-        : {}),
-      ...(typeof pwResult?.longitude === "number"
-        ? { longitude: pwResult.longitude }
+      ...(typeof (fastResult?.longitude ?? pwResult?.longitude) === "number"
+        ? { longitude: fastResult?.longitude ?? pwResult?.longitude }
         : {}),
     };
   }
@@ -399,7 +485,7 @@ export function createSidecarServer(options = {}) {
   return createServer(async (request, response) => {
     const pathname = (request.url || "").split("?")[0];
 
-    // GET /health
+    // GET /health (intentionally public for container/orchestrator health probes)
     if (request.method === "GET" && pathname === "/health") {
       const status = await statusFn().catch(() => ({
         playwrightAvailable: false,
@@ -410,13 +496,22 @@ export function createSidecarServer(options = {}) {
         ok: true,
         status: "ok",
         mode: gosomBinary ? "playwright+gosom" : "playwright-primary",
+        fastHttpPbAvailable: enableFastPb,
         browserAvailable: status.browserAvailable,
         playwrightAvailable: status.playwrightAvailable,
         chromiumPath: status.chromiumPath,
         gosomAvailable: Boolean(gosomBinary),
+        proxyCount: proxyPool.size,
+        cacheSize: lookupCache.size,
+        authEnabled: Boolean(authToken),
         activeRequests: running.size,
         capacity,
       });
+    }
+
+    // Require Bearer auth on all operational endpoints when VITRINE_SIDECAR_TOKEN is set
+    if (!isAuthorized(request, authToken)) {
+      return send(response, 401, { error: "Unauthorized." });
     }
 
     // GET /storefront?path=...
@@ -488,6 +583,12 @@ export function createSidecarServer(options = {}) {
           });
         }
         const key = cidFromLink(url) || url.href;
+        if (body?.forceRefresh !== true) {
+          const cached = readCachedListing(key);
+          if (cached) {
+            return send(response, 200, { listing: cached, cached: true });
+          }
+        }
         let task = running.get(key);
         if (!task) {
           if (running.size >= capacity) {
@@ -500,6 +601,9 @@ export function createSidecarServer(options = {}) {
           running.set(key, task);
         }
         const listing = await task;
+        if (listing) {
+          writeCachedListing(key, listing);
+        }
         return send(response, 200, { listing });
       } catch (error) {
         if (!response.destroyed) {
@@ -526,17 +630,18 @@ const isCliEntry =
   import.meta.url === pathToFileURL(process.argv[1]).href;
 
 if (isCliEntry) {
-  const port = Number(process.env.VITRINE_GOSOM_PORT ?? 8788);
+  const port = Number(process.env.PORT ?? process.env.VITRINE_GOSOM_PORT ?? 8788);
+  const host = process.env.VITRINE_SIDECAR_HOST || "127.0.0.1";
   if (!Number.isInteger(port) || port < 0 || port > 65535) {
-    throw new Error("Configure a valid VITRINE_GOSOM_PORT (0-65535).");
+    throw new Error("Configure a valid PORT / VITRINE_GOSOM_PORT (0-65535).");
   }
   const server = createSidecarServer();
-  server.listen(port, "127.0.0.1", () => {
+  server.listen(port, host, () => {
     const addr = server.address();
     const listeningPort =
       typeof addr === "object" && addr ? addr.port : port;
     process.stdout.write(
-      `Vitrine Maps sidecar listening on 127.0.0.1:${listeningPort}\n`,
+      `Vitrine Fetcher Node listening on ${host}:${listeningPort}\n`,
     );
   });
 }

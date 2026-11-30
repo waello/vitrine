@@ -1,0 +1,34 @@
+# Deploy a multi-region Vitrine Fetcher Swarm on Fly.io:
+#   fly launch --config sidecar/fly.toml --dockerfile sidecar/Dockerfile
+#   fly secrets set VITRINE_SIDECAR_TOKEN="<random-secret>"
+#   fly scale count 2 --region cdg,mad
+
+app = "vitrine-fetcher"
+primary_region = "cdg"
+
+[build]
+  dockerfile = "Dockerfile"
+
+[env]
+  PORT = "8788"
+  VITRINE_SIDECAR_HOST = "0.0.0.0"
+  VITRINE_MAPS_CONCURRENCY = "4"
+
+[http_service]
+  internal_port = 8788
+  force_https = true
+  auto_stop_machines = "suspend"
+  auto_start_machines = true
+  min_machines_running = 0
+
+  [[http_service.checks]]
+    grace_period = "10s"
+    interval = "30s"
+    method = "GET"
+    timeout = "5s"
+    path = "/health"
+
+[[vm]]
+  memory = "256mb"
+  cpu_kind = "shared"
+  cpus = 1

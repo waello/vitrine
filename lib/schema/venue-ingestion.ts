@@ -217,6 +217,8 @@ export interface TransportOptions {
   fetch?: typeof fetch;
   resolveDns?: (host: string) => Promise<string[]>;
   sidecarUrl?: string;
+  sidecarUrls?: string[];
+  sidecarToken?: string;
   sidecarFetcher?: { fetch: typeof fetch };
   enableOcr?: boolean;
   ocrRunner?: (imageUrl: string) => Promise<string>;
