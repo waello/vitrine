@@ -1,5 +1,5 @@
 import { sql } from "drizzle-orm";
-import { index, integer, sqliteTable, text, uniqueIndex } from "drizzle-orm/sqlite-core";
+import { index, integer, real, sqliteTable, text, uniqueIndex } from "drizzle-orm/sqlite-core";
 
 export const venues = sqliteTable("venues", {
   id: text().primaryKey(),
@@ -24,7 +24,30 @@ export const venues = sqliteTable("venues", {
   design: text().notNull().default("{}"),
   qr_service: integer().notNull().default(0),
   waitlist: integer().notNull().default(0),
-}, (v) => [uniqueIndex("venue_slug").on(v.slug), index("venue_owner").on(v.owner)]);
+  latitude: real(),
+  longitude: real(),
+  governorate: text(),
+  city: text(),
+  place_id: text(),
+  maps_cid: text(),
+  maps_ftid: text(),
+  website_url: text(),
+  instagram_url: text(),
+  tiktok_url: text(),
+  facebook_url: text(),
+  rating: real(),
+  review_count: integer(),
+  hours_json: text(),
+  language: text().notNull().default("fr"),
+  dedupe_key: text(),
+  source_metadata_json: text(),
+}, (v) => [
+  uniqueIndex("venue_slug").on(v.slug),
+  index("venue_owner").on(v.owner),
+  index("venue_governorate").on(v.governorate),
+  index("venue_place_id").on(v.place_id),
+  index("venue_dedupe_key").on(v.dedupe_key),
+]);
 
 export const menu = sqliteTable("menu", {
   id: text().primaryKey(),
@@ -37,6 +60,9 @@ export const menu = sqliteTable("menu", {
   tags: text().notNull().default(""),
   photo: text().notNull().default(""),
   featured: integer().notNull().default(0),
+  variants_json: text(),
+  confidence: real(),
+  sort_order: integer().notNull().default(0),
 }, (m) => [index("menu_venue").on(m.venue)]);
 
 export const venueTables = sqliteTable("venue_tables", {
@@ -108,3 +134,52 @@ export const accountThrottle = sqliteTable("account_throttle", {
   count: integer().notNull(),
   expires_at: integer().notNull(),
 }, (t) => [index("throttle_expiry").on(t.expires_at)]);
+
+export const importJobs = sqliteTable("import_jobs", {
+  id: text().primaryKey(),
+  owner: text().notNull(),
+  name: text().notNull().default(""),
+  source_type: text().notNull().default("manual"),
+  governorate: text().notNull().default(""),
+  status: text().notNull().default("pending"),
+  total: integer().notNull().default(0),
+  processed: integer().notNull().default(0),
+  succeeded: integer().notNull().default(0),
+  failed: integer().notNull().default(0),
+  skipped_duplicates: integer().notNull().default(0),
+  merged_count: integer().notNull().default(0),
+  with_menu_count: integer().notNull().default(0),
+  config_json: text().notNull().default("{}"),
+  summary_json: text().notNull().default("{}"),
+  error: text().notNull().default(""),
+  created_at: integer().notNull(),
+  updated_at: integer().notNull(),
+  completed_at: integer(),
+}, (j) => [
+  index("import_jobs_status_created").on(j.status, j.created_at),
+  index("import_jobs_owner_created").on(j.owner, j.created_at),
+]);
+
+export const importJobItems = sqliteTable("import_job_items", {
+  id: text().primaryKey(),
+  job_id: text().notNull().references(() => importJobs.id, { onDelete: "cascade" }),
+  input_url: text().notNull(),
+  canonical_url: text().notNull().default(""),
+  platform: text().notNull().default(""),
+  status: text().notNull().default("pending"),
+  attempts: integer().notNull().default(0),
+  venue_id: text().references(() => venues.id, { onDelete: "set null" }),
+  dedupe_key: text(),
+  governorate: text().notNull().default(""),
+  menu_item_count: integer().notNull().default(0),
+  result_json: text(),
+  diagnostics_json: text().notNull().default("[]"),
+  error: text().notNull().default(""),
+  duration_ms: integer().notNull().default(0),
+  created_at: integer().notNull(),
+  updated_at: integer().notNull(),
+}, (i) => [
+  index("import_job_items_job_status").on(i.job_id, i.status),
+  index("import_job_items_venue").on(i.venue_id),
+  index("import_job_items_dedupe").on(i.dedupe_key),
+]);

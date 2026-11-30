@@ -1,10 +1,77 @@
+import { normalizeMultilingualText } from "./tunisia/normalize";
+
+export type VenueLanguage = "fr" | "ar" | "en";
+
 export type Venue = {
   id: string; slug: string; name: string; kind: "restaurant" | "cafe"; source: string;
   description: string; address: string; phone: string; photo: string; currency: string;
   timezone: string; theme: string; days: string; open: number; close: number; duration: number;
   booking: number; published: number; design: string; qr_service: number; waitlist: number;
+  latitude?: number | null;
+  longitude?: number | null;
+  governorate?: string | null;
+  city?: string | null;
+  place_id?: string | null;
+  maps_cid?: string | null;
+  maps_ftid?: string | null;
+  website_url?: string | null;
+  instagram_url?: string | null;
+  tiktok_url?: string | null;
+  facebook_url?: string | null;
+  rating?: number | null;
+  review_count?: number | null;
+  hours_json?: string | null;
+  language?: VenueLanguage;
+  dedupe_key?: string | null;
+  source_metadata_json?: string | null;
 };
-export type MenuItem = { id: string; name: string; category: string; details: string; price: number; available: number; tags: string; photo: string; featured: number };
+export type MenuItem = {
+  id: string; name: string; category: string; details: string; price: number;
+  available: number; tags: string; photo: string; featured: number;
+  variants_json?: string | null;
+  confidence?: number | null;
+  sort_order?: number;
+};
+export type ImportJob = {
+  id: string;
+  owner: string;
+  name: string;
+  source_type: string;
+  governorate: string;
+  status: string;
+  total: number;
+  processed: number;
+  succeeded: number;
+  failed: number;
+  skipped_duplicates: number;
+  merged_count: number;
+  with_menu_count: number;
+  config_json: string;
+  summary_json: string;
+  error: string;
+  created_at: number;
+  updated_at: number;
+  completed_at: number | null;
+};
+export type ImportJobItem = {
+  id: string;
+  job_id: string;
+  input_url: string;
+  canonical_url: string;
+  platform: string;
+  status: string;
+  attempts: number;
+  venue_id: string | null;
+  dedupe_key: string | null;
+  governorate: string;
+  menu_item_count: number;
+  result_json: string | null;
+  diagnostics_json: string;
+  error: string;
+  duration_ms: number;
+  created_at: number;
+  updated_at: number;
+};
 export type Table = { id: string; name: string; area: string; seats: number; enabled: number };
 export type Reservation = {
   id: string; table_id: string; table_name: string; date: string; start: number; end: number;
@@ -19,6 +86,7 @@ export const DEMO_VENUE: Venue = {
   address: "La Marsa, Tunis", phone: "", photo: "/courtyard.webp", currency: "TND",
   timezone: "Africa/Tunis", theme: "olive", days: "0,1,2,3,4,5,6", open: 720, close: 1320,
   duration: 90, booking: 1, published: 1, design: "{}", qr_service: 1, waitlist: 1,
+  governorate: "Tunis", city: "La Marsa", language: "en",
 };
 export const DEMO_MENU: MenuItem[] = [
   { id: "1", category: "Small plates", name: "Burrata & heirloom tomatoes", details: "Basil, preserved lemon and extra virgin olive oil", price: 24000, available: 1, tags: "vegetarian", photo: "", featured: 0 },
@@ -102,7 +170,6 @@ export type ServiceBoard = { requests: ServiceRequest[]; waiting: WaitEntry[] };
 export const requestLabels: Record<RequestKind, string> = { server: "Call a server", bill: "Request the bill" };
 
 export function matchesMenuItem(item: MenuItem, query: string) {
-  const normalize = (value: string) => value.normalize("NFD").replace(/\p{M}/gu, "").toLowerCase();
-  const term = normalize(query.trim());
-  return !term || normalize(`${item.name} ${item.details} ${item.category}`).includes(term);
+  const term = normalizeMultilingualText(query);
+  return !term || normalizeMultilingualText(`${item.name} ${item.details} ${item.category}`).includes(term);
 }

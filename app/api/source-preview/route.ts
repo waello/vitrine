@@ -1,168 +1,689 @@
-import { reviewedMenuReference } from "../../../lib/vitrine-menu-references";
-import { consistentBusinessName, inspectSource, type SourcePreview } from "../../../lib/vitrine-source";
-
 import { createHash } from "node:crypto";
 import { env } from "cloudflare:workers";
-import { database } from "../../../lib/vitrine-db";
-import { importPublicWebsite } from "../../../lib/vitrine-website-fetch";
-import { publicWebsiteUrl } from "../../../lib/vitrine-website-url";
+import { extractSource } from "../../../lib/pipeline/orchestrator";
+import type {
+  ExtractedVenue,
+  ExtractionDiagnostic,
+  TransportOptions,
+} from "../../../lib/schema/venue-ingestion";
+import { computeDedupeKeys, mergeVenues } from "../../../lib/tunisia/dedupe";
+import { checkOrigin, database } from "../../../lib/vitrine-db";
 import { findPublicListing } from "../../../lib/vitrine-listing";
-import { readTikTokProfile } from "../../../lib/vitrine-tiktok";
-import { findPhotoMenu } from "../../../lib/vitrine-photo-menu";
-import { readMapsSource } from "../../../lib/vitrine-maps-reader";
+import type { ProfilePreview, PublicListing } from "../../../lib/vitrine-listing-data";
+import type { MapsEvidence } from "../../../lib/vitrine-maps-data";
+import type { MenuDraftRow } from "../../../lib/vitrine-menu-import";
+import { inspectSource, type SourcePreview } from "../../../lib/vitrine-source";
+import { assertSafePublicUrl } from "../../../lib/vitrine-source-resolve";
 import type { WebsiteImport } from "../../../lib/vitrine-website-data";
+import {
+  isPrivateOrBlockedHost,
+  publicWebsiteUrl,
+} from "../../../lib/vitrine-website-url";
 
 export const dynamic = "force-dynamic";
 
-const redirectStatus = new Set([301, 302, 303, 307, 308]);
-
-// Only request recognized short-link hosts and token paths. A redirect to a full
-// profile or Maps link is parsed as a URL, without downloading the destination.
-async function expandShareLink(source: SourcePreview) {
-  if (!source.short) return source;
-  const signal = AbortSignal.timeout(9000);
-  const seen = new Set<string>();
-  let current = source;
-  try {
-    for (let hop = 0; hop < 4; hop++) {
-      if (seen.has(current.url)) break;
-      seen.add(current.url);
-      const response = await fetch(current.url, { redirect: "manual", signal });
-      const location = response.headers.get("location");
-      if (response.body) void response.body.cancel().catch(() => {});
-      if (!redirectStatus.has(response.status) || !location) break;
-      const next = inspectSource(new URL(location, current.url).href);
-      if (next.platform !== source.platform) break;
-      if (!next.short) return next;
-      current = next;
-    }
-  } catch {
-    // The submitted share link is still a useful reference if it does not expand.
-  }
-  return source;
-}
+const MAX_BODY_BYTES = 4096;
+const MAX_URL_LENGTH = 2048;
 
 function json(data: unknown, status = 200) {
   return Response.json(data, { status, headers: { "Cache-Control": "no-store" } });
 }
 
-async function requestAllowed(limits: { label: string; count: number }[]) {
+function readRuntimeEnv(key: string): string | undefined {
+  const fromWorker = (env as unknown as Record<string, unknown>)[key];
+  if (typeof fromWorker === "string" && fromWorker.trim()) {
+    return fromWorker.trim();
+  }
+  if (typeof process !== "undefined" && process.env) {
+    const fromNode = process.env[key];
+    if (typeof fromNode === "string" && fromNode.trim()) {
+      return fromNode.trim();
+    }
+  }
+  return undefined;
+}
+
+function toSidecarFetcher(
+  binding: Fetcher | undefined,
+): TransportOptions["sidecarFetcher"] {
+  if (!binding) return undefined;
+  return {
+    fetch: ((input: RequestInfo | URL, init?: RequestInit) =>
+      binding.fetch(
+        input as Parameters<Fetcher["fetch"]>[0],
+        init as Parameters<Fetcher["fetch"]>[1],
+      ) as unknown as Promise<Response>) as typeof fetch,
+  };
+}
+
+async function requestAllowed(limits: { label: string; count: number }[]): Promise<boolean> {
+  if (!env.DB) return true;
   const now = Date.now();
   const windowMs = 10 * 60_000;
-  const db = database();
-  const increments = await db.batch(limits.map(({ label }) => db.prepare(`
-    INSERT INTO account_throttle (bucket, count, expires_at) VALUES (?,1,?)
-    ON CONFLICT(bucket) DO UPDATE SET count=CASE WHEN expires_at<=? THEN 1 ELSE count+1 END,
-      expires_at=CASE WHEN expires_at<=? THEN excluded.expires_at ELSE expires_at END RETURNING count
-  `).bind(createHash("sha256").update(label).digest("hex"), now + windowMs, now, now)));
-  return increments.every((entry, index) => Number((entry.results[0] as { count: number }).count) <= limits[index].count);
+  try {
+    const db = database();
+    const increments = await db.batch(
+      limits.map(({ label }) =>
+        db
+          .prepare(
+            `INSERT INTO account_throttle (bucket, count, expires_at) VALUES (?,1,?)
+             ON CONFLICT(bucket) DO UPDATE SET
+               count=CASE WHEN expires_at<=? THEN 1 ELSE count+1 END,
+               expires_at=CASE WHEN expires_at<=? THEN excluded.expires_at ELSE expires_at END
+             RETURNING count`,
+          )
+          .bind(
+            createHash("sha256").update(label).digest("hex"),
+            now + windowMs,
+            now,
+            now,
+          ),
+      ),
+    );
+    return increments.every(
+      (entry, index) =>
+        Number((entry.results[0] as { count: number } | undefined)?.count ?? 0) <=
+        limits[index].count,
+    );
+  } catch (err) {
+    const message = err instanceof Error ? err.message : String(err);
+    if (/no such table/i.test(message)) return true;
+    return true;
+  }
+}
+
+function extractHandleFromUrl(url: string | undefined, platform: "tiktok" | "instagram"): string {
+  if (!url) return "";
+  try {
+    const parsed = new URL(url);
+    const segments = parsed.pathname.split("/").filter(Boolean);
+    if (platform === "tiktok") {
+      const handleSeg = segments.find((seg) => seg.startsWith("@"));
+      return handleSeg ? handleSeg.slice(1) : "";
+    }
+    const first = segments[0] ?? "";
+    if (!first || ["p", "reel", "reels", "stories", "explore", "share", "accounts"].includes(first.toLowerCase())) {
+      return "";
+    }
+    return first.replace(/^@/, "");
+  } catch {
+    return "";
+  }
+}
+
+function toMenuDraftRows(venue: ExtractedVenue): MenuDraftRow[] {
+  return venue.menu.map((item) => ({
+    name: item.name,
+    category: item.category || "Menu",
+    details: item.details ?? "",
+    price: item.priceMillimes ?? 0,
+    ...(item.priceText ? { priceText: item.priceText } : {}),
+    ...(item.variants?.length ? { variants: item.variants } : {}),
+  }));
+}
+
+function buildResolvedPreview(input: SourcePreview, venue: ExtractedVenue | null): SourcePreview {
+  if (!venue) return input;
+  let updated: SourcePreview = { ...input };
+  if (venue.canonicalUrl && venue.canonicalUrl !== input.url) {
+    try {
+      updated = inspectSource(venue.canonicalUrl);
+    } catch {
+      updated = { ...input, url: venue.canonicalUrl };
+    }
+  }
+  return {
+    ...updated,
+    name: venue.name || updated.name,
+    address: venue.address || updated.address,
+    ...(typeof venue.latitude === "number" ? { latitude: venue.latitude } : {}),
+    ...(typeof venue.longitude === "number" ? { longitude: venue.longitude } : {}),
+    ...(venue.placeId ? { placeId: venue.placeId } : {}),
+    ...(venue.cid ? { cid: venue.cid } : {}),
+    ...(venue.featureId ? { featureId: venue.featureId } : {}),
+  };
+}
+
+function buildLegacyProjections(
+  preview: SourcePreview,
+  venue: ExtractedVenue | null,
+  listing: PublicListing | null,
+  diagnostics: ExtractionDiagnostic[],
+) {
+  let maps: MapsEvidence | undefined;
+  let website: WebsiteImport | undefined;
+  let tiktok: { name: string; handle?: string; url: string } | undefined;
+  let instagram: { name: string; handle?: string; url: string } | undefined;
+  let profile: ProfilePreview | null = null;
+
+  if (venue) {
+    const isMaps =
+      venue.platform === "google_maps" ||
+      Boolean(venue.placeId || venue.cid || venue.featureId);
+
+    if (isMaps) {
+      maps = {
+        source: venue.canonicalUrl || venue.sourceUrl,
+        name: venue.name,
+        address: venue.address ?? "",
+        phone: venue.phone ?? "",
+        rating: venue.rating ?? null,
+        reviewCount: venue.reviewCount ?? null,
+        photos: venue.photos,
+        ...(venue.gallery.length ? { gallery: venue.gallery } : {}),
+        reviews: venue.reviews,
+        ...(venue.placeId ? { placeId: venue.placeId } : {}),
+        ...(venue.cid ? { cid: venue.cid } : {}),
+        ...(venue.featureId ? { featureId: venue.featureId } : {}),
+        ...(typeof venue.latitude === "number" ? { latitude: venue.latitude } : {}),
+        ...(typeof venue.longitude === "number" ? { longitude: venue.longitude } : {}),
+        kind: venue.kind,
+        ...(venue.description ? { description: venue.description } : {}),
+        ...(venue.hours?.length ? { hours: venue.hours } : {}),
+        socialLinks: venue.socialLinks,
+        ...(venue.socialLinks.website ? { website: venue.socialLinks.website } : {}),
+        ...(venue.menuUrl ? { menuUrl: venue.menuUrl } : {}),
+        ...(venue.socialLinks.orderingUrls?.length
+          ? { orderUrls: venue.socialLinks.orderingUrls }
+          : {}),
+        ...(venue.menu.length ? { menuItems: venue.menu } : {}),
+      };
+    }
+
+    const websiteSource =
+      venue.socialLinks.website ||
+      venue.menuUrl ||
+      (venue.platform === "website" || venue.platform === "linkinbio"
+        ? venue.canonicalUrl
+        : "");
+
+    if (venue.menu.length > 0 || websiteSource) {
+      const effectiveSource = websiteSource || venue.canonicalUrl || venue.sourceUrl;
+      website = {
+        source: effectiveSource,
+        ...(venue.cid ? { mapsCid: venue.cid } : {}),
+        name: venue.name,
+        address: venue.address ?? "",
+        phone: venue.phone ?? "",
+        description: venue.description ?? "",
+        currency: venue.currency || "TND",
+        menu: toMenuDraftRows(venue),
+        menuUrl: venue.menuUrl || effectiveSource,
+        ...(venue.socialLinks.orderingUrls?.[0]
+          ? { orderingLink: venue.socialLinks.orderingUrls[0] }
+          : {}),
+        photos: venue.photos.map((url) => ({
+          url,
+          source: effectiveSource,
+          alt: venue.name,
+        })),
+        reviews: venue.reviews.map((excerpt) => ({
+          excerpt,
+          source: effectiveSource,
+        })),
+        reviewUrl: "",
+      };
+    }
+
+    const tiktokUrl =
+      venue.platform === "tiktok" ? venue.canonicalUrl : venue.socialLinks.tiktok;
+    if (tiktokUrl) {
+      const handle = extractHandleFromUrl(tiktokUrl, "tiktok");
+      tiktok = {
+        name: venue.name,
+        ...(handle ? { handle } : {}),
+        url: tiktokUrl,
+      };
+      if (handle && !profile) {
+        profile = { name: venue.name, handle, url: tiktokUrl };
+      }
+    }
+
+    const instagramUrl =
+      venue.platform === "instagram"
+        ? venue.canonicalUrl
+        : venue.socialLinks.instagram;
+    if (instagramUrl) {
+      const handle = extractHandleFromUrl(instagramUrl, "instagram");
+      instagram = {
+        name: venue.name,
+        ...(handle ? { handle } : {}),
+        url: instagramUrl,
+      };
+      if (handle && !profile && preview.platform === "Instagram") {
+        profile = { name: venue.name, handle, url: instagramUrl };
+      }
+    }
+  }
+
+  let websiteError: string | undefined;
+  if (!venue) {
+    const primaryDiag =
+      diagnostics.find((d) => Boolean(d.hint)) ?? diagnostics[0];
+    websiteError =
+      primaryDiag?.hint ||
+      primaryDiag?.message ||
+      "Could not extract business details from this link.";
+  } else if (venue.menu.length === 0) {
+    const actionableDiag = diagnostics.find((d) =>
+      [
+        "instagram_auth_wall",
+        "tiktok_challenge",
+        "robots_disallowed",
+        "pdf_parse_failed",
+        "not_found",
+        "timeout",
+        "vision_timeout",
+        "rate_limited",
+      ].includes(d.code),
+    );
+    if (actionableDiag) {
+      websiteError = actionableDiag.hint || actionableDiag.message;
+    }
+  }
+
+  return {
+    listing,
+    maps,
+    website,
+    tiktok,
+    instagram,
+    profile,
+    websiteError,
+  };
+}
+
+function isBlockingDiagnostic(diag: ExtractionDiagnostic): boolean {
+  return (
+    diag.code === "ssrf_blocked" ||
+    diag.code === "dns_rebind_blocked" ||
+    diag.code === "invalid_url"
+  );
 }
 
 export async function POST(request: Request) {
-  if (request.headers.get("origin") !== new URL(request.url).origin) return json({ error: "Open the preview from Vitrine and try again." }, 403);
-  if (Number(request.headers.get("content-length")) > 4096) return json({ error: "That link is too long." }, 413);
+  if (!checkOrigin(request)) {
+    return json({ error: "Open the preview from Vitrine and try again." }, 403);
+  }
+  if (Number(request.headers.get("content-length")) > MAX_BODY_BYTES) {
+    return json({ error: "That link is too long." }, 413);
+  }
 
   const raw = await request.text().catch(() => "");
-  if (raw.length > 4096) return json({ error: "That link is too long." }, 413);
-  try {
-    const value = JSON.parse(raw) as { source?: unknown; website?: unknown } | null;
-    if (typeof value?.source !== "string" || value.source.length > 2048) return json({ error: "Paste one business profile link." }, 400);
-    const input = inspectSource(value.source);
-    const suppliedWebsite = typeof value.website === "string" && value.website.trim() ?
-      publicWebsiteUrl(value.website.startsWith("https://") ? value.website : "https://" + value.website) :
-      input.platform === "Website" ? publicWebsiteUrl(input.url) : null;
-    if (value.website && !suppliedWebsite) return json({ error: "Enter the public website of this business." }, 400);
-    const known = reviewedMenuReference(input.url);
-    if (known?.maps && known.menuPages?.length && !suppliedWebsite) {
-      return json({ preview: { ...input, name: known.name, address: known.address }, maps: known.maps,
-        website: { name: known.name, source: known.menuUrl, menuUrl: known.menuUrl, menuPages: known.menuPages,
-          address: known.address, phone: known.phone, description: known.description, menu: known.menu, currency: "TND",
-          photos: [], reviews: [], reviewUrl: "" } });
-    }
-    const ip = request.headers.get("cf-connecting-ip") ?? "unknown";
-    if (input.platform !== "Google Maps" && (input.short || input.platform === "TikTok") && !await requestAllowed([{ label: "profile-client:" + ip, count: 30 }])) {
-      return json({ preview: input, websiteError: "Import limit reached. Try again in 10 minutes." });
-    }
-    const preview = await expandShareLink(input);
-    const profileLookup = readTikTokProfile(preview).catch(() => null);
-    const listing = findPublicListing(preview);
-    const reader = env.CUSTOMER_HTTP_MAPS_IMPORT;
-    let mapsResult: Awaited<ReturnType<typeof readMapsSource>> = null;
-    let mapsError = "";
-    if (preview.platform === "Google Maps") {
-      const cache = await caches.open("vitrine-maps").catch(() => null);
-      const cacheKey = new URL("/_import-cache/maps-v5", request.url);
-      const feature = preview.url.match(/!1s(0x[\da-f]+:0x[\da-f]+)/i)?.[1];
-      cacheKey.searchParams.set("source", feature || preview.url);
-      const cached = await cache?.match(cacheKey.href).catch(() => undefined);
-      if (cached) {
-        const value = await cached.json() as { maps: import("../../../lib/vitrine-maps-data").MapsEvidence; menu: string | null; website: string | null; orders: string[] };
-        mapsResult = { maps: value.maps, menu: publicWebsiteUrl(value.menu || ""), website: publicWebsiteUrl(value.website || ""),
-          orders: value.orders.map(url => publicWebsiteUrl(url)).filter((url): url is URL => Boolean(url)) };
-      } else {
-        mapsResult = await readMapsSource(reader, preview, request.signal).catch(() => null);
-        if (mapsResult) await cache?.put(cacheKey.href, Response.json(mapsResult, { headers: { "Cache-Control": "public, max-age=3600" } })).catch(() => {});
-        else mapsError = "Google Maps did not return listing details. Retry the import or paste the restaurant’s website.";
-      }
-    }
-    const base = { preview, listing, maps: mapsResult?.maps, profile: await profileLookup };
-    const [preferredOrder, alternativeOrder] = mapsResult?.orders ?? [];
-    const candidates = suppliedWebsite ? [suppliedWebsite] : [mapsResult?.menu, preferredOrder, mapsResult?.website, alternativeOrder,
-      listing?.website ? publicWebsiteUrl(listing.website) : null].filter((url): url is URL => Boolean(url));
-    let website: WebsiteImport | undefined;
-    let websiteError: string | undefined;
-    const visited = new Set<string>();
-    const expectedName = preview.platform === "Google Maps" ? mapsResult?.maps.name || preview.name : suppliedWebsite ? "" : listing?.name ?? "";
-    let linkedMerchant = "";
-    for (const candidate of candidates) {
-      if (request.signal.aborted || visited.size >= 8) break;
-      if (visited.has(candidate.href)) continue;
-      visited.add(candidate.href);
-      if (preview.platform !== "Google Maps" && !await requestAllowed([
-        { label: "website-client:" + ip, count: 20 },
-        { label: "website-host:" + candidate.hostname.replace(/^www\./, ""), count: 30 },
-      ])) { websiteError = "Import limit reached. Try again in 10 minutes."; break; }
-      try {
-        const result = await importPublicWebsite(candidate, reader);
-        const directlyListedMenu = mapsResult?.menu?.href === candidate.href;
-        const expected = linkedMerchant && candidate.hostname === "order.online" ? linkedMerchant : expectedName;
-        const featureId = preview.url.match(/!1s0x[\da-f]+:(0x[\da-f]+)!/i)?.[1];
-        const cid = featureId ? BigInt(featureId).toString() : new URL(preview.url).searchParams.get("cid");
-        const samePlace = preview.platform === "Google Maps" && Boolean(cid && cid === result.mapsCid);
-        if (!samePlace && expected && (result.name || !suppliedWebsite) && !consistentBusinessName(expected, result.name) &&
-            !(directlyListedMenu && !result.name && result.menu.length)) {
-          websiteError = "Vitrine couldn’t confirm that the website belongs to this business. Check the link or upload a menu.";
-          continue;
-        }
-        website ??= result;
-        if (result.menu.length) { website = result; break; }
-        if ((result.menuImage || result.menuPages?.length) && !website.menuImage && !website.menuPages?.length) website = result;
-        if (mapsResult && result.menuUrl) {
-          const menu = publicWebsiteUrl(result.menuUrl);
-          if (menu && !visited.has(menu.href) && !candidates.some(url => url.href === menu.href)) {
-            candidates.splice(candidates.indexOf(candidate) + 1, 0, menu);
-          }
-        }
-        if (result.orderingLink && result.name && !linkedMerchant) {
-          const ordering = publicWebsiteUrl(result.orderingLink);
-          if (ordering && !visited.has(ordering.href)) {
-            linkedMerchant = result.name;
-            candidates.splice(candidates.indexOf(candidate) + 1, 0, ordering);
-          }
-        }
-      } catch (error) {
-        websiteError = error instanceof Error && error.message.startsWith("This website") ? error.message : "Could not read the website. Try a public menu page or upload the menu.";
-      }
-    }
-    if (mapsResult && !website?.menu.length && !website?.menuImage && !website?.menuPages?.length) {
-      const album = await findPhotoMenu(mapsResult.maps, request.signal).catch(() => null);
-      if (album) {
-        website = { source: album.menuUrl, name: mapsResult.maps.name, address: "", phone: "",
-          description: "", photos: [], reviews: [], reviewUrl: "", ...website, ...album };
-      }
-    }
-    return json({ ...base, website, websiteError: website ? undefined : websiteError || mapsError || undefined });
-  } catch (error) {
-    return json({ error: error instanceof SyntaxError ? "Paste one business profile link." : (error as Error).message }, 400);
+  if (raw.length > MAX_BODY_BYTES) {
+    return json({ error: "That link is too long." }, 413);
   }
+
+  let body: { source?: unknown; website?: unknown } | null = null;
+  try {
+    const parsed = JSON.parse(raw) as unknown;
+    if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
+      return json(
+        {
+          error: "Paste one business profile link.",
+          diagnostics: [
+            {
+              stage: "parse",
+              code: "invalid_url",
+              message: "Request body must be a JSON object with a source field.",
+              recoverable: false,
+            },
+          ],
+          attemptedStrategies: [],
+        },
+        400,
+      );
+    }
+    body = parsed as { source?: unknown; website?: unknown };
+  } catch {
+    return json(
+      {
+        error: "Paste one business profile link.",
+        diagnostics: [
+          {
+            stage: "parse",
+            code: "invalid_url",
+            message: "Malformed JSON request body.",
+            recoverable: false,
+          },
+        ],
+        attemptedStrategies: [],
+      },
+      400,
+    );
+  }
+
+  if (
+    typeof body.source !== "string" ||
+    body.source.trim().length === 0 ||
+    body.source.length > MAX_URL_LENGTH
+  ) {
+    return json(
+      {
+        error:
+          typeof body.source === "string" && body.source.length > MAX_URL_LENGTH
+            ? "That link is too long (maximum 2048 characters)."
+            : "Paste one business profile link.",
+        diagnostics: [
+          {
+            stage: "parse",
+            code: "invalid_url",
+            message:
+              typeof body.source === "string" && body.source.length > MAX_URL_LENGTH
+                ? "Source URL exceeds 2048 characters."
+                : "Empty or missing source link.",
+            recoverable: false,
+          },
+        ],
+        attemptedStrategies: [],
+      },
+      400,
+    );
+  }
+
+  const trimmedSource = body.source.trim();
+  try {
+    const rawCandidate = new URL(trimmedSource);
+    if (
+      (rawCandidate.protocol === "http:" || rawCandidate.protocol === "https:") &&
+      isPrivateOrBlockedHost(rawCandidate.hostname)
+    ) {
+      const reason = `Blocked private or internal host: ${rawCandidate.hostname}`;
+      return json(
+        {
+          error: reason,
+          diagnostics: [
+            {
+              stage: "security",
+              code: "ssrf_blocked",
+              message: reason,
+              recoverable: false,
+            },
+          ],
+          attemptedStrategies: ["security_preflight"],
+        },
+        400,
+      );
+    }
+  } catch {
+    // Non-URL share text will be parsed by inspectSource below.
+  }
+
+  let input: SourcePreview;
+  try {
+    input = inspectSource(body.source);
+  } catch (err) {
+    const message =
+      err instanceof Error ? err.message : "Paste a valid business profile link.";
+    return json(
+      {
+        error: message,
+        diagnostics: [
+          {
+            stage: "parse",
+            code: "invalid_url",
+            message,
+            recoverable: false,
+          },
+        ],
+        attemptedStrategies: [],
+      },
+      400,
+    );
+  }
+
+  let inputUrl: URL;
+  try {
+    inputUrl = new URL(input.url);
+  } catch {
+    return json(
+      {
+        error: "Paste a valid public business URL.",
+        diagnostics: [
+          {
+            stage: "parse",
+            code: "invalid_url",
+            message: "Invalid source URL.",
+            recoverable: false,
+          },
+        ],
+        attemptedStrategies: [],
+      },
+      400,
+    );
+  }
+
+  const preflight = await assertSafePublicUrl(inputUrl);
+  if (!preflight.ok) {
+    const reason = preflight.reason || "Blocked unsafe or non-public URL.";
+    const code = /resolved to non-public ip/i.test(reason)
+      ? "dns_rebind_blocked"
+      : "ssrf_blocked";
+    return json(
+      {
+        error: reason,
+        diagnostics: [
+          {
+            stage: "security",
+            code,
+            message: reason,
+            recoverable: false,
+          },
+        ],
+        attemptedStrategies: ["security_preflight"],
+      },
+      400,
+    );
+  }
+
+  let suppliedWebsite: URL | null = null;
+  if (typeof body.website === "string" && body.website.trim().length > 0) {
+    const rawWeb = body.website.trim();
+    if (rawWeb.length > MAX_URL_LENGTH) {
+      return json(
+        {
+          error: "Enter a valid public website URL for this business.",
+          diagnostics: [
+            {
+              stage: "parse",
+              code: "invalid_url",
+              message: "Website URL exceeds 2048 characters.",
+              recoverable: false,
+            },
+          ],
+          attemptedStrategies: [],
+        },
+        400,
+      );
+    }
+    const candidateWeb = /^https?:\/\//i.test(rawWeb)
+      ? rawWeb
+      : `https://${rawWeb}`;
+    const parsedWeb = publicWebsiteUrl(candidateWeb);
+    if (!parsedWeb) {
+      return json(
+        {
+          error: "Enter a valid public website URL for this business.",
+          diagnostics: [
+            {
+              stage: "parse",
+              code: "invalid_url",
+              message: "Invalid or non-public website URL.",
+              recoverable: false,
+            },
+          ],
+          attemptedStrategies: [],
+        },
+        400,
+      );
+    }
+    const webPreflight = await assertSafePublicUrl(parsedWeb);
+    if (!webPreflight.ok) {
+      const reason = webPreflight.reason || "Blocked unsafe or non-public website URL.";
+      return json(
+        {
+          error: reason,
+          diagnostics: [
+            {
+              stage: "security",
+              code: /resolved to non-public ip/i.test(reason)
+                ? "dns_rebind_blocked"
+                : "ssrf_blocked",
+              message: reason,
+              recoverable: false,
+            },
+          ],
+          attemptedStrategies: ["security_preflight"],
+        },
+        400,
+      );
+    }
+    suppliedWebsite = parsedWeb;
+  } else if (body.website !== undefined && body.website !== null && body.website !== "") {
+    return json(
+      {
+        error: "Enter a valid public website URL for this business.",
+        diagnostics: [
+          {
+            stage: "parse",
+            code: "invalid_url",
+            message: "Website field must be a string.",
+            recoverable: false,
+          },
+        ],
+        attemptedStrategies: [],
+      },
+      400,
+    );
+  }
+
+  const ip = request.headers.get("cf-connecting-ip") ?? "unknown";
+  const throttleLimits: { label: string; count: number }[] = [
+    { label: "source-preview-client:" + ip, count: 40 },
+  ];
+  if (suppliedWebsite) {
+    throttleLimits.push({
+      label: "website-host:" + suppliedWebsite.hostname.replace(/^www\./, ""),
+      count: 30,
+    });
+  }
+  const allowed = await requestAllowed(throttleLimits);
+  if (!allowed) {
+    return json(
+      {
+        error: "Import limit reached. Try again in 10 minutes.",
+        source: input,
+        preview: input,
+        venue: null,
+        diagnostics: [
+          {
+            stage: "throttle",
+            code: "rate_limited",
+            message: "Import limit reached. Try again in 10 minutes.",
+            recoverable: true,
+          },
+        ],
+        attemptedStrategies: [],
+        websiteError: "Import limit reached. Try again in 10 minutes.",
+      },
+      429,
+    );
+  }
+
+  const transportOpts: TransportOptions = {
+    sidecarFetcher: toSidecarFetcher(env.CUSTOMER_HTTP_MAPS_IMPORT),
+    sidecarUrl: readRuntimeEnv("VITRINE_SIDECAR_URL"),
+    igSessionId: readRuntimeEnv("VITRINE_IG_SESSIONID"),
+    socialProxyUrl: readRuntimeEnv("VITRINE_SOCIAL_PROXY_URL"),
+    googlePlacesApiKey: readRuntimeEnv("GOOGLE_PLACES_API_KEY"),
+    visionApiKey:
+      readRuntimeEnv("VITRINE_VISION_API_KEY") ||
+      readRuntimeEnv("GEMINI_API_KEY") ||
+      readRuntimeEnv("OPENAI_API_KEY"),
+    enableOcr: false,
+    timeoutMs: 22_000,
+  };
+
+  const primary = await extractSource(body.source, transportOpts);
+
+  const primaryBlocking = primary.diagnostics.find(isBlockingDiagnostic);
+  if (!primary.ok && !primary.venue && primaryBlocking) {
+    return json(
+      {
+        error: primaryBlocking.message,
+        diagnostics: primary.diagnostics,
+        attemptedStrategies: primary.attemptedStrategies,
+        durationMs: primary.durationMs,
+      },
+      400,
+    );
+  }
+
+  let venue: ExtractedVenue | null = primary.venue;
+  let diagnostics: ExtractionDiagnostic[] = [...primary.diagnostics];
+  const strategiesSet = new Set<string>(primary.attemptedStrategies);
+  let durationMs = primary.durationMs;
+
+  if (suppliedWebsite && suppliedWebsite.href !== input.url) {
+    const webResult = await extractSource(suppliedWebsite.href, transportOpts);
+    const webBlocking = webResult.diagnostics.find(isBlockingDiagnostic);
+    if (!webResult.ok && !webResult.venue && webBlocking) {
+      return json(
+        {
+          error: webBlocking.message,
+          diagnostics: [...diagnostics, ...webResult.diagnostics],
+          attemptedStrategies: Array.from(
+            new Set([...strategiesSet, ...webResult.attemptedStrategies]),
+          ),
+          durationMs: durationMs + webResult.durationMs,
+        },
+        400,
+      );
+    }
+
+    durationMs += webResult.durationMs;
+    diagnostics = [...diagnostics, ...webResult.diagnostics];
+    for (const strat of webResult.attemptedStrategies) {
+      strategiesSet.add(strat);
+    }
+
+    if (venue && webResult.venue) {
+      const merged = mergeVenues(venue, webResult.venue);
+      venue = {
+        ...merged,
+        menu: merged.menu.length > 0 ? merged.menu : webResult.venue.menu,
+        menuUrl: webResult.venue.menuUrl || merged.menuUrl,
+        socialLinks: {
+          ...merged.socialLinks,
+          website:
+            webResult.venue.socialLinks.website ||
+            merged.socialLinks.website ||
+            suppliedWebsite.href,
+        },
+      };
+      venue.dedupeKeys = computeDedupeKeys(venue);
+    } else if (!venue && webResult.venue) {
+      venue = webResult.venue;
+    }
+  }
+
+  const resolvedPreview = buildResolvedPreview(input, venue);
+  const listing = findPublicListing(resolvedPreview);
+  const legacy = buildLegacyProjections(
+    resolvedPreview,
+    venue,
+    listing,
+    diagnostics,
+  );
+
+  return json({
+    ok: Boolean(venue),
+    source: resolvedPreview,
+    preview: resolvedPreview,
+    venue,
+    diagnostics,
+    attemptedStrategies: Array.from(strategiesSet),
+    durationMs,
+    ...legacy,
+  });
 }

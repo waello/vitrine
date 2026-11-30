@@ -76,10 +76,13 @@ export default async function AdminPage({ searchParams }: { searchParams: Promis
   const siteCount = (siteTotal.results[0] as { count: number }).count;
   return <div className="admin-page">
     <header className="site-header wrap">
-      <Brand/><div className="account-links"><a className="login-link" href="/dashboard">My workspace</a><WorkspaceAccountLinks admin={false}/></div>
+      <Brand/><div className="account-links"><a className="login-link" href="/admin/batch">Batch import</a><a className="login-link" href="/dashboard">My workspace</a><WorkspaceAccountLinks admin={false}/></div>
     </header>
     <main className="wrap admin-main">
-      <h1>Vitrine admin</h1>
+      <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", flexWrap: "wrap", gap: "12px" }}>
+        <h1>Vitrine admin</h1>
+        <a className="button button-primary" href="/admin/batch">Tunisia batch import</a>
+      </div>
       <dl className="admin-metrics">
         {metricLabels.map(([field, label]) => <div className="panel" key={field}><dt>{label}</dt><dd>{Number(totals[field] ?? 0).toLocaleString("en")}</dd></div>)}
       </dl>

@@ -1,23 +1,79 @@
 import { env } from "cloudflare:workers";
-import { chooseStarts, DEMO_MENU, DEMO_TABLES, DEMO_VENUE, type MenuItem, type Reservation, type Slot, type Table, type Venue, walkInTime } from "./vitrine";
+import {
+  chooseStarts,
+  DEMO_MENU,
+  DEMO_TABLES,
+  DEMO_VENUE,
+  type ImportJob,
+  type ImportJobItem,
+  type MenuItem,
+  type Reservation,
+  type Slot,
+  type Table,
+  type Venue,
+  type VenueLanguage,
+  walkInTime,
+} from "./vitrine";
 
 export function database() {
   if (!env.DB) throw new Error("Database unavailable.");
   return env.DB;
 }
 
-const venueFields = "id, slug, name, kind, source, description, address, phone, photo, currency, timezone, theme, days, open, close, duration, booking, published, design, qr_service, waitlist";
+export const VENUE_FIELDS = [
+  "id", "slug", "name", "kind", "source", "description", "address", "phone", "photo", "currency",
+  "timezone", "theme", "days", "open", "close", "duration", "booking", "published", "design", "qr_service", "waitlist",
+  "latitude", "longitude", "governorate", "city", "place_id", "maps_cid", "maps_ftid",
+  "website_url", "instagram_url", "tiktok_url", "facebook_url", "rating", "review_count",
+  "hours_json", "language", "dedupe_key", "source_metadata_json",
+].join(", ");
+
+const venueFields = VENUE_FIELDS;
+
+const VALID_LANGUAGES = new Set<VenueLanguage>(["fr", "ar", "en"]);
+
+export function normalizeVenueRow(row: Venue | null): Venue | null {
+  if (!row) return null;
+  const language: VenueLanguage =
+    row.language && VALID_LANGUAGES.has(row.language) ? row.language : "fr";
+  return { ...row, language };
+}
+
+export function normalizeMenuItemRow(row: MenuItem): MenuItem {
+  return { ...row, sort_order: row.sort_order ?? 0 };
+}
 
 export async function ownVenue(owner: string, slug: string) {
-  return database().prepare(`SELECT ${venueFields} FROM venues WHERE owner=? AND slug=?`).bind(owner, slug).first<Venue>();
+  const row = await database()
+    .prepare(`SELECT ${venueFields} FROM venues WHERE owner=? AND slug=?`)
+    .bind(owner, slug)
+    .first<Venue>();
+  return normalizeVenueRow(row);
 }
 
 export async function getVenue(slug: string, owner?: string) {
   if (slug === DEMO_VENUE.slug) return DEMO_VENUE;
   const db = database();
-  return owner
-    ? db.prepare(`SELECT ${venueFields} FROM venues WHERE slug=? AND (published=1 OR owner=?)`).bind(slug, owner).first<Venue>()
-    : db.prepare(`SELECT ${venueFields} FROM venues WHERE slug=? AND published=1`).bind(slug).first<Venue>();
+  const row = owner
+    ? await db.prepare(`SELECT ${venueFields} FROM venues WHERE slug=? AND (published=1 OR owner=?)`).bind(slug, owner).first<Venue>()
+    : await db.prepare(`SELECT ${venueFields} FROM venues WHERE slug=? AND published=1`).bind(slug).first<Venue>();
+  return normalizeVenueRow(row);
+}
+
+export async function findVenueByDedupeKey(dedupeKey: string) {
+  const row = await database()
+    .prepare(`SELECT ${venueFields} FROM venues WHERE dedupe_key=? LIMIT 1`)
+    .bind(dedupeKey)
+    .first<Venue>();
+  return normalizeVenueRow(row);
+}
+
+export async function findVenueByPlaceId(placeId: string) {
+  const row = await database()
+    .prepare(`SELECT ${venueFields} FROM venues WHERE place_id=? LIMIT 1`)
+    .bind(placeId)
+    .first<Venue>();
+  return normalizeVenueRow(row);
 }
 
 export async function listVenues(owner: string) {
@@ -28,14 +84,20 @@ export async function listVenues(owner: string) {
 function menuQuery(venue: Venue) {
   return database().prepare(`
     SELECT id, name, category, details, price, available, tags, featured,
-      CASE WHEN photo='' THEN '' ELSE '/api/menu-photo/'||?||'/'||id||'?v='||length(photo)||'-'||hex(substr(photo,-13,9)) END AS photo
-    FROM menu WHERE venue=? ORDER BY rowid
+      variants_json, confidence, sort_order,
+      CASE
+        WHEN photo='' THEN ''
+        WHEN photo LIKE 'data:%' THEN '/api/menu-photo/'||?||'/'||id||'?v='||length(photo)||'-'||hex(substr(photo,-13,9))
+        ELSE photo
+      END AS photo
+    FROM menu WHERE venue=? ORDER BY sort_order, rowid
   `).bind(venue.slug, venue.id);
 }
 
 export async function getMenu(venue: Venue) {
   if (venue.id === "demo") return DEMO_MENU;
-  return (await menuQuery(venue).all<MenuItem>()).results;
+  const rows = (await menuQuery(venue).all<MenuItem>()).results;
+  return rows.map(normalizeMenuItemRow);
 }
 
 export async function getWorkspace(venue: Venue, date: string) {
@@ -45,7 +107,12 @@ export async function getWorkspace(venue: Venue, date: string) {
     db.prepare("SELECT r.id, r.table_id, t.name AS table_name, r.date, r.start, r.end, r.party, r.name, r.contact, r.status, r.channel FROM reservations r JOIN venue_tables t ON t.id=r.table_id WHERE r.venue=? AND r.date=? ORDER BY r.start, r.name").bind(venue.id, date),
     menuQuery(venue),
   ]);
-  return { venue, tables: result[0].results as Table[], reservations: result[1].results as Reservation[], items: result[2].results as MenuItem[] };
+  return {
+    venue,
+    tables: result[0].results as Table[],
+    reservations: result[1].results as Reservation[],
+    items: (result[2].results as MenuItem[]).map(normalizeMenuItemRow),
+  };
 }
 
 export async function getSlots(venue: Venue, date: string, party: number, channel = "website"): Promise<Slot[]> {
@@ -101,4 +168,35 @@ export async function insertBooking(venue: Venue, booking: {
 export function checkOrigin(request: Request) {
   const origin = request.headers.get("origin");
   return origin === new URL(request.url).origin;
+}
+
+export async function listImportJobs(limit = 50): Promise<ImportJob[]> {
+  const safeLimit = Number.isFinite(limit) ? Math.floor(limit) : 50;
+  const boundedLimit = Math.max(1, Math.min(200, safeLimit));
+  const rows = await database()
+    .prepare(
+      "SELECT id, owner, name, source_type, governorate, status, total, processed, succeeded, failed, skipped_duplicates, merged_count, with_menu_count, config_json, summary_json, error, created_at, updated_at, completed_at FROM import_jobs ORDER BY created_at DESC LIMIT ?",
+    )
+    .bind(boundedLimit)
+    .all<ImportJob>();
+  return rows.results;
+}
+
+export async function getImportJob(jobId: string): Promise<ImportJob | null> {
+  return database()
+    .prepare(
+      "SELECT id, owner, name, source_type, governorate, status, total, processed, succeeded, failed, skipped_duplicates, merged_count, with_menu_count, config_json, summary_json, error, created_at, updated_at, completed_at FROM import_jobs WHERE id=?",
+    )
+    .bind(jobId)
+    .first<ImportJob>();
+}
+
+export async function getImportJobItems(jobId: string): Promise<ImportJobItem[]> {
+  const rows = await database()
+    .prepare(
+      "SELECT id, job_id, input_url, canonical_url, platform, status, attempts, venue_id, dedupe_key, governorate, menu_item_count, result_json, diagnostics_json, error, duration_ms, created_at, updated_at FROM import_job_items WHERE job_id=? ORDER BY created_at ASC, rowid ASC",
+    )
+    .bind(jobId)
+    .all<ImportJobItem>();
+  return rows.results;
 }
