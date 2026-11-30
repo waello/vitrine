@@ -1,5 +1,6 @@
 import { createHash } from "node:crypto";
 import { env } from "cloudflare:workers";
+import { readVisionTransportFromEnv } from "../../../lib/extractors/vision-menu";
 import { extractSource } from "../../../lib/pipeline/orchestrator";
 import type {
   ExtractedVenue,
@@ -674,10 +675,7 @@ export async function POST(request: Request) {
     igSessionId: readRuntimeEnv("VITRINE_IG_SESSIONID"),
     socialProxyUrl: readRuntimeEnv("VITRINE_SOCIAL_PROXY_URL"),
     googlePlacesApiKey: readRuntimeEnv("GOOGLE_PLACES_API_KEY"),
-    visionApiKey:
-      readRuntimeEnv("VITRINE_VISION_API_KEY") ||
-      readRuntimeEnv("GEMINI_API_KEY") ||
-      readRuntimeEnv("OPENAI_API_KEY"),
+    ...readVisionTransportFromEnv(readRuntimeEnv),
     enableOcr: false,
     timeoutMs: 22_000,
   };

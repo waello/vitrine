@@ -1,10 +1,11 @@
 import { spawn } from "node:child_process";
 import { timingSafeEqual } from "node:crypto";
 import { promises as dns } from "node:dns";
+import { existsSync } from "node:fs";
 import { mkdtemp, rm, writeFile } from "node:fs/promises";
 import { createServer } from "node:http";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { join, resolve } from "node:path";
 import { createInterface } from "node:readline";
 import { pathToFileURL } from "node:url";
 import ipaddr from "ipaddr.js";
@@ -306,6 +307,81 @@ function isAuthorized(request, authToken) {
   return timingSafeEqual(provided, expected);
 }
 
+const MAX_OCR_IMAGE_BYTES = 10_000_000;
+
+async function defaultSidecarOcr(input, signal) {
+  let imageBuffer = null;
+  if (typeof input.base64 === "string" && input.base64.trim()) {
+    const cleanB64 = input.base64.replace(/^data:image\/[a-z0-9.+-]+;base64,/i, "").replace(/\s+/g, "");
+    imageBuffer = Buffer.from(cleanB64, "base64");
+    if (imageBuffer.byteLength === 0 || imageBuffer.byteLength > MAX_OCR_IMAGE_BYTES) {
+      throw Object.assign(new Error("OCR image exceeds 10 MB cap or is empty."), { status: 400 });
+    }
+  } else if (typeof input.url === "string" && input.url.trim()) {
+    const res = await fetch(input.url, {
+      redirect: "error",
+      signal,
+      headers: {
+        "User-Agent": "VitrineImport/1.0",
+        Accept: "image/*",
+      },
+    });
+    if (!res.ok || !res.body) {
+      await res.body?.cancel().catch(() => {});
+      throw Object.assign(new Error(`Could not download image (HTTP ${res.status}).`), { status: 502 });
+    }
+    const contentType = (res.headers.get("content-type") || "").split(";")[0].trim().toLowerCase();
+    if (!contentType.startsWith("image/")) {
+      await res.body?.cancel().catch(() => {});
+      throw Object.assign(new Error("Target URL did not return an image."), { status: 400 });
+    }
+    const chunks = [];
+    let total = 0;
+    for await (const chunk of res.body) {
+      total += chunk.length;
+      if (total > MAX_OCR_IMAGE_BYTES) {
+        throw Object.assign(new Error("OCR image exceeds 10 MB limit."), { status: 413 });
+      }
+      chunks.push(chunk);
+    }
+    imageBuffer = Buffer.concat(chunks, total);
+  } else {
+    throw Object.assign(new Error("Provide url or base64 image for OCR."), { status: 400 });
+  }
+
+  const { createWorker } = await import("tesseract.js");
+  const ocrDir = resolve(process.cwd(), "public/ocr");
+  const langPath = existsSync(ocrDir) ? ocrDir : undefined;
+  const requested = Array.isArray(input.langs) && input.langs.length > 0
+    ? input.langs.filter((l) => typeof l === "string" && /^[a-z]{3}$/i.test(l)).slice(0, 3)
+    : ["eng", "fra", "ara"];
+  const langs = langPath
+    ? requested.filter(
+        (l) =>
+          existsSync(resolve(langPath, `${l}.traineddata.gz`)) ||
+          existsSync(resolve(langPath, `${l}.traineddata`)),
+      )
+    : requested;
+  const effectiveLangs = langs.length > 0 ? langs : ["eng", "fra"];
+
+  const worker = await createWorker(
+    effectiveLangs,
+    1,
+    langPath ? { langPath, logger: () => {} } : { logger: () => {} },
+  );
+  try {
+    const out = await worker.recognize(imageBuffer);
+    const text = typeof out?.data?.text === "string" ? out.data.text : "";
+    const confidence =
+      typeof out?.data?.confidence === "number" && Number.isFinite(out.data.confidence)
+        ? Math.max(0, Math.min(1, Math.round(out.data.confidence) / 100))
+        : 0;
+    return { ok: true, text, confidence, langs: effectiveLangs };
+  } finally {
+    await worker.terminate().catch(() => {});
+  }
+}
+
 export function createSidecarServer(options = {}) {
   const gosomBinary = options.gosomBinary ?? process.env.VITRINE_GOSOM_BIN ?? "";
   const authToken = (options.authToken ?? process.env.VITRINE_SIDECAR_TOKEN ?? "").trim();
@@ -318,6 +394,7 @@ export function createSidecarServer(options = {}) {
   );
   const readMapsFn = options.readMapsMenuLinks ?? readMapsMenuLinks;
   const renderPageFn = options.renderPageDom ?? renderPageDom;
+  const runOcrFn = options.runOcr ?? defaultSidecarOcr;
   const resolveDnsFn = options.resolveDns;
   const statusFn = options.getPlaywrightStatus ?? getPlaywrightStatus;
   const enableFastPb = options.enableFastPb ?? !options.readMapsMenuLinks;
@@ -497,6 +574,7 @@ export function createSidecarServer(options = {}) {
         status: "ok",
         mode: gosomBinary ? "playwright+gosom" : "playwright-primary",
         fastHttpPbAvailable: enableFastPb,
+        ocrAvailable: true,
         browserAvailable: status.browserAvailable,
         playwrightAvailable: status.playwrightAvailable,
         chromiumPath: status.chromiumPath,
@@ -517,6 +595,62 @@ export function createSidecarServer(options = {}) {
     // GET /storefront?path=...
     if (request.method === "GET" && request.url?.startsWith("/storefront?")) {
       return readStorefront(request, response);
+    }
+
+    // POST /ocr — internal Tesseract OCR on public image URLs or base64 uploads
+    if (request.method === "POST" && pathname === "/ocr") {
+      try {
+        const body = await readJsonBody(request, 14_000_000);
+        let validatedUrl = undefined;
+        if (typeof body?.url === "string" && body.url.trim()) {
+          const check = await validatePublicRenderUrl(body.url, resolveDnsFn);
+          if (!check.ok) {
+            return send(response, check.status, { error: check.reason });
+          }
+          validatedUrl = check.url;
+        } else if (typeof body?.base64 !== "string" || !body.base64.trim()) {
+          return send(response, 400, {
+            error: "Provide url or base64 image for OCR.",
+          });
+        }
+        if (running.size >= capacity) {
+          response.setHeader("Retry-After", "3");
+          return send(response, 429, { error: "OCR worker is busy." });
+        }
+        const ocrKey = `ocr:${Date.now()}:${Math.random().toString(36).slice(2)}`;
+        const ocrTask = Promise.resolve()
+          .then(() =>
+            runOcrFn(
+              {
+                url: validatedUrl,
+                base64: body?.base64,
+                mimeType: body?.mimeType,
+                langs: body?.langs,
+              },
+              AbortSignal.timeout(25_000),
+            ),
+          )
+          .finally(() => running.delete(ocrKey));
+        running.set(ocrKey, ocrTask);
+        const result = await ocrTask;
+        return send(response, 200, result);
+      } catch (error) {
+        if (!response.destroyed) {
+          const status =
+            typeof error?.status === "number"
+              ? error.status
+              : error instanceof SyntaxError
+                ? 400
+                : 502;
+          return send(response, status, {
+            error:
+              error instanceof Error
+                ? error.message
+                : "Could not run OCR on target image.",
+          });
+        }
+      }
+      return;
     }
 
     // POST /render-page

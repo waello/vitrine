@@ -4,15 +4,31 @@ import {
   type ExtractedMenuItem,
   type ExtractionDiagnostic,
   type MenuVariant,
+  type TransportOptions,
 } from "../schema/venue-ingestion";
-import { normalizeMultilingualText, parseTunisianPrice } from "../tunisia/normalize";
-import { MAX_MENU_DRAFT_ROWS } from "../vitrine-menu-import";
+import {
+  detectLanguage,
+  normalizeMultilingualText,
+  parseTunisianPrice,
+} from "../tunisia/normalize";
+import {
+  MAX_MENU_DRAFT_ROWS,
+  parseMenuTextToItems,
+} from "../vitrine-menu-import";
 import {
   isPrivateOrBlockedHost,
   isPublicIpAddress,
 } from "../vitrine-website-url";
 
-export type VisionProvider = "gemini" | "openai" | "anthropic";
+export type VisionProvider = "openai" | "gemini" | "anthropic";
+
+export const OPENAI_VISION_MODELS = [
+  "gpt-6-luna",
+  "gpt-4o-mini",
+  "gpt-4o",
+  "gpt-4.1-mini",
+  "gpt-4.1",
+] as const;
 
 export interface VisionImageInput {
   url?: string;
@@ -31,36 +47,104 @@ export interface VisionMenuOptions {
   timeoutMs?: number;
   defaultCurrency?: string;
   maxImages?: number;
+  menuLanguage?: string;
+  minConfidence?: number;
+  inlineImages?: boolean;
+  imageDetail?: "low" | "high" | "auto";
   env?: Record<string, string | undefined>;
+}
+
+export interface ResolvedVisionConfig {
+  provider: VisionProvider;
+  apiKey: string;
+  model: string;
+  apiBaseUrl?: string;
+}
+
+export interface VisionRuntimeStatus {
+  configured: boolean;
+  provider: VisionProvider | null;
+  model: string;
+  baseUrlHost: string | null;
+  customBaseUrl: boolean;
 }
 
 export interface VisionMenuResult {
   ok: boolean;
   skipped: boolean;
   provider?: VisionProvider;
+  model?: string;
+  photosAnalyzed?: number;
   items: ExtractedMenuItem[];
   currency: string;
   diagnostics: ExtractionDiagnostic[];
 }
 
-const DEFAULT_TIMEOUT_MS = 20_000;
+const DEFAULT_TIMEOUT_MS = 25_000;
 const DEFAULT_MAX_IMAGES = 4;
 const MAX_INLINE_IMAGE_BYTES = 10_000_000;
 
 const DEFAULT_MODELS: Record<VisionProvider, string> = {
+  openai: "gpt-6-luna",
   gemini: "gemini-2.0-flash",
-  openai: "gpt-4o-mini",
   anthropic: "claude-3-5-sonnet-latest",
 };
 
-const VISION_SYSTEM_PROMPT = `You extract restaurant and cafe menu items from photos (French, Arabic, Tunisian Darija, English).
-Return ONLY valid JSON with shape:
-{"currency":"TND","items":[{"name":"string","category":"string","details":"string?","priceMillimes":12500,"priceText":"string?","variants":[{"label":"26cm","priceMillimes":14000}]}]}
+function parseVisionProvider(raw?: string): VisionProvider | undefined {
+  const normalized = (raw ?? "").trim().toLowerCase();
+  if (
+    normalized === "openai" ||
+    normalized === "gemini" ||
+    normalized === "anthropic"
+  ) {
+    return normalized;
+  }
+  return undefined;
+}
+
+function buildVisionSystemPrompt(
+  defaultCurrency: string,
+  menuLanguage?: string,
+): string {
+  const langHint = menuLanguage?.trim()
+    ? `Primary expected menu language/script: ${menuLanguage.trim()} (preserve exact original item names and descriptions in whatever language appears on the menu).`
+    : "Menus may be in French, Arabic, Tunisian Darija, English, Italian, or any other language — always preserve exact original item names and descriptions.";
+
+  return `You are a precision restaurant and cafe menu extraction engine reading uploaded menu photos.
+${langHint}
+Return ONLY valid JSON matching this exact schema:
+{
+  "isMenuPhoto": true,
+  "currency": "${defaultCurrency}",
+  "items": [
+    {
+      "category": "Pizzas",
+      "name": "Pizza Margherita",
+      "description": "Sauce tomate, mozzarella, basilic frais",
+      "price": 14.0,
+      "priceMillimes": 14000,
+      "currency": "${defaultCurrency}",
+      "priceText": "14,000 DT",
+      "language": "fr",
+      "confidence": 0.94,
+      "imageIndex": 0,
+      "variants": [{"label": "26cm", "priceMillimes": 14000}]
+    }
+  ]
+}
 Rules:
-- Convert prices to integer millimes (1 TND = 1000 millimes, e.g. 12.5 DT -> 12500, 4 DT -> 4000).
-- For market/variable prices ("selon arrivage", "au poids", "حسب السوق"), set priceMillimes to null and put the label in priceText.
-- Include variants when multiple sizes/portions appear (e.g. 26cm/33cm, S/M/L, Simple/Double).
-- Do NOT invent items not visible in the image. If no menu items exist, return {"currency":"TND","items":[]}.`;
+- If an image is NOT a menu (e.g., food dish, interior, exterior, selfie) or contains no readable menu items, skip it. If none of the images contain menu items, return {"isMenuPhoto":false,"currency":"${defaultCurrency}","items":[]}.
+- Preserve the original item name and description verbatim; set "description" to null if absent.
+- Detect the ISO 639-1 2-letter "language" code for each item (e.g. "fr", "ar", "en", "it", "es").
+- Provide "price" as the printed numeric amount (e.g. 12.5 or 14) and "priceMillimes" as integer thousandths (e.g. 12.5 DT -> 12500, $14.00 -> 14000).
+- Set "currency" to the ISO 4217 code visible on the menu (e.g. "TND", "EUR", "USD", "GBP"), defaulting to "${defaultCurrency}" if implied.
+- Put exact original price formatting in "priceText" (e.g. "12,500 DT", "$14.00").
+- For market/variable prices ("selon arrivage", "au poids", "market price", "حسب السوق"), set "price" and "priceMillimes" to null and put the text in "priceText".
+- Include "variants" whenever multiple sizes/portions appear (e.g. 26cm/33cm, S/M/L, Simple/Double).
+- Set "confidence" between 0.0 and 1.0 reflecting how clearly the item name and price were read.
+- Set "imageIndex" to the 0-based index of the input image where the item appears.
+- Do NOT invent or hallucinate items that are not visibly written in the photos.`;
+}
 
 function readEnv(
   opts?: VisionMenuOptions,
@@ -78,53 +162,195 @@ function detectProviderFromKey(key: string): VisionProvider {
   return "openai";
 }
 
+function resolveEnvBaseUrl(
+  env: Record<string, string | undefined> | undefined,
+  provider: VisionProvider,
+): string | undefined {
+  const custom = env?.VITRINE_VISION_BASE_URL?.trim();
+  if (custom) return custom;
+  if (provider === "openai") {
+    const openaiBase = env?.OPENAI_BASE_URL?.trim();
+    if (openaiBase) return openaiBase;
+  }
+  return undefined;
+}
+
+function resolveEnvModel(
+  env: Record<string, string | undefined> | undefined,
+  provider: VisionProvider,
+): string | undefined {
+  const custom = env?.VITRINE_VISION_MODEL?.trim();
+  if (custom) return custom;
+  if (provider === "openai") {
+    const openaiModel = env?.OPENAI_VISION_MODEL?.trim();
+    if (openaiModel) return openaiModel;
+  }
+  return undefined;
+}
+
 export function resolveVisionConfig(
   opts?: VisionMenuOptions,
-): { provider: VisionProvider; apiKey: string; model: string } | null {
+): ResolvedVisionConfig | null {
+  const env = readEnv(opts);
+  const envProvider = parseVisionProvider(env?.VITRINE_VISION_PROVIDER);
   const directKey = (opts?.apiKey ?? opts?.visionApiKey ?? "").trim();
+  const explicitBaseUrl = opts?.apiBaseUrl?.trim();
+
   if (directKey) {
     const provider: VisionProvider =
       opts?.provider ??
-      (opts?.apiBaseUrl ? "openai" : detectProviderFromKey(directKey));
+      (explicitBaseUrl ? "openai" : envProvider ?? detectProviderFromKey(directKey));
+    const apiBaseUrl = explicitBaseUrl || resolveEnvBaseUrl(env, provider);
     return {
       provider,
       apiKey: directKey,
-      model: opts?.model?.trim() || DEFAULT_MODELS[provider],
+      model:
+        opts?.model?.trim() ||
+        resolveEnvModel(env, provider) ||
+        DEFAULT_MODELS[provider],
+      ...(apiBaseUrl ? { apiBaseUrl } : {}),
     };
   }
 
-  const env = readEnv(opts);
+  // Allow explicit keyless OpenAI-compatible endpoints (e.g. local Ollama / vLLM / LM Studio)
+  if (explicitBaseUrl) {
+    const provider: VisionProvider = opts?.provider ?? "openai";
+    return {
+      provider,
+      apiKey: "",
+      model:
+        opts?.model?.trim() ||
+        resolveEnvModel(env, provider) ||
+        DEFAULT_MODELS[provider],
+      apiBaseUrl: explicitBaseUrl,
+    };
+  }
+
   if (!env) return null;
 
+  const genericKey = env.VITRINE_VISION_API_KEY?.trim();
+  const preferredProvider = opts?.provider ?? envProvider;
+
   const envCandidates: Array<{ provider: VisionProvider; key?: string }> = [
-    { provider: "gemini", key: env.GEMINI_API_KEY },
     { provider: "openai", key: env.OPENAI_API_KEY },
+    { provider: "gemini", key: env.GEMINI_API_KEY },
     { provider: "anthropic", key: env.ANTHROPIC_API_KEY },
   ];
 
-  if (opts?.provider) {
+  if (preferredProvider) {
     const match = envCandidates.find(
-      (c) => c.provider === opts.provider && c.key?.trim(),
+      (c) => c.provider === preferredProvider && c.key?.trim(),
     );
-    if (!match?.key?.trim()) return null;
+    const chosenKey = genericKey || match?.key?.trim() || "";
+    const apiBaseUrl = resolveEnvBaseUrl(env, preferredProvider);
+    if (!chosenKey && !apiBaseUrl) return null;
     return {
-      provider: match.provider,
-      apiKey: match.key.trim(),
-      model: opts.model?.trim() || DEFAULT_MODELS[match.provider],
+      provider: preferredProvider,
+      apiKey: chosenKey,
+      model:
+        opts?.model?.trim() ||
+        resolveEnvModel(env, preferredProvider) ||
+        DEFAULT_MODELS[preferredProvider],
+      ...(apiBaseUrl ? { apiBaseUrl } : {}),
+    };
+  }
+
+  if (genericKey) {
+    const baseUrl = env.VITRINE_VISION_BASE_URL?.trim();
+    const provider: VisionProvider = baseUrl
+      ? "openai"
+      : detectProviderFromKey(genericKey);
+    const apiBaseUrl = baseUrl || resolveEnvBaseUrl(env, provider);
+    return {
+      provider,
+      apiKey: genericKey,
+      model:
+        opts?.model?.trim() ||
+        resolveEnvModel(env, provider) ||
+        DEFAULT_MODELS[provider],
+      ...(apiBaseUrl ? { apiBaseUrl } : {}),
     };
   }
 
   for (const candidate of envCandidates) {
     if (candidate.key?.trim()) {
+      const apiBaseUrl = resolveEnvBaseUrl(env, candidate.provider);
       return {
         provider: candidate.provider,
         apiKey: candidate.key.trim(),
-        model: opts?.model?.trim() || DEFAULT_MODELS[candidate.provider],
+        model:
+          opts?.model?.trim() ||
+          resolveEnvModel(env, candidate.provider) ||
+          DEFAULT_MODELS[candidate.provider],
+        ...(apiBaseUrl ? { apiBaseUrl } : {}),
       };
     }
   }
 
+  const keylessBase =
+    env.VITRINE_VISION_BASE_URL?.trim() || env.OPENAI_BASE_URL?.trim();
+  if (keylessBase) {
+    return {
+      provider: "openai",
+      apiKey: "",
+      model:
+        opts?.model?.trim() ||
+        resolveEnvModel(env, "openai") ||
+        DEFAULT_MODELS.openai,
+      apiBaseUrl: keylessBase,
+    };
+  }
+
   return null;
+}
+
+export function readVisionTransportFromEnv(
+  readKey: (key: string) => string | undefined,
+): Pick<
+  TransportOptions,
+  "visionApiKey" | "visionProvider" | "visionModel" | "visionBaseUrl"
+> {
+  const envMap: Record<string, string | undefined> = {
+    VITRINE_VISION_API_KEY: readKey("VITRINE_VISION_API_KEY"),
+    OPENAI_API_KEY: readKey("OPENAI_API_KEY"),
+    GEMINI_API_KEY: readKey("GEMINI_API_KEY"),
+    ANTHROPIC_API_KEY: readKey("ANTHROPIC_API_KEY"),
+    VITRINE_VISION_PROVIDER: readKey("VITRINE_VISION_PROVIDER"),
+    VITRINE_VISION_MODEL: readKey("VITRINE_VISION_MODEL"),
+    OPENAI_VISION_MODEL: readKey("OPENAI_VISION_MODEL"),
+    VITRINE_VISION_BASE_URL: readKey("VITRINE_VISION_BASE_URL"),
+    OPENAI_BASE_URL: readKey("OPENAI_BASE_URL"),
+  };
+  const resolved = resolveVisionConfig({ env: envMap });
+  if (!resolved) return {};
+  return {
+    ...(resolved.apiKey ? { visionApiKey: resolved.apiKey } : {}),
+    visionProvider: resolved.provider,
+    visionModel: resolved.model,
+    ...(resolved.apiBaseUrl ? { visionBaseUrl: resolved.apiBaseUrl } : {}),
+  };
+}
+
+export function getVisionRuntimeStatus(
+  readKey: (key: string) => string | undefined,
+): VisionRuntimeStatus {
+  const transport = readVisionTransportFromEnv(readKey);
+  const configured = Boolean(transport.visionApiKey || transport.visionBaseUrl);
+  let baseUrlHost: string | null = null;
+  if (transport.visionBaseUrl) {
+    try {
+      baseUrlHost = new URL(transport.visionBaseUrl).host;
+    } catch {
+      baseUrlHost = "custom";
+    }
+  }
+  return {
+    configured,
+    provider: transport.visionProvider ?? null,
+    model: transport.visionModel ?? DEFAULT_MODELS.openai,
+    baseUrlHost,
+    customBaseUrl: Boolean(transport.visionBaseUrl),
+  };
 }
 
 function bytesToBase64(bytes: Uint8Array): string {
@@ -193,10 +419,44 @@ function normalizeMillimesValue(
   return { priceMillimes: null, currency: defaultCurrency };
 }
 
+const ISO_LANG_RE = /^[a-z]{2}(?:-[a-z]{2})?$/i;
+
+function resolveItemLanguage(
+  rawLang: unknown,
+  sampleText: string,
+  hintLang?: string,
+): string {
+  if (typeof rawLang === "string") {
+    const cleaned = rawLang.trim().toLowerCase().slice(0, 12);
+    if (ISO_LANG_RE.test(cleaned)) {
+      return cleaned.slice(0, 2);
+    }
+  }
+  const detected = detectLanguage(sampleText);
+  if (detected) return detected;
+  if (hintLang && ISO_LANG_RE.test(hintLang.trim())) {
+    return hintLang.trim().toLowerCase().slice(0, 2);
+  }
+  return "fr";
+}
+
+function parseConfidenceValue(raw: unknown): number {
+  if (typeof raw === "number" && Number.isFinite(raw)) {
+    if (raw > 1 && raw <= 100) return Math.round((raw / 100) * 100) / 100;
+    return Math.max(0, Math.min(1, Math.round(raw * 100) / 100));
+  }
+  return 0.85;
+}
+
 function parseVisionPayload(
   rawText: string,
   defaultCurrency: string,
-  sourceUrl?: string,
+  images: readonly VisionImageInput[],
+  opts?: {
+    menuLanguage?: string;
+    minConfidence?: number;
+    scrapedAt?: string;
+  },
 ): { items: ExtractedMenuItem[]; currency: string } {
   const cleaned = stripJsonFences(rawText);
   let parsed: unknown;
@@ -223,13 +483,20 @@ function parseVisionPayload(
       : Array.isArray(root.menu)
         ? root.menu
         : [];
-  let currency =
+  let rootCurrency =
     typeof root.currency === "string" && root.currency.trim()
-      ? root.currency.trim().toUpperCase()
+      ? root.currency.trim().toUpperCase().slice(0, 6)
       : defaultCurrency;
 
+  const minConfidence =
+    typeof opts?.minConfidence === "number" && Number.isFinite(opts.minConfidence)
+      ? Math.max(0, Math.min(1, opts.minConfidence))
+      : 0;
+  const scrapedAt = opts?.scrapedAt || new Date().toISOString();
+  const fallbackImageUrl = images.find((img) => img.url)?.url;
+
   const items: ExtractedMenuItem[] = [];
-  const seen = new Set<string>();
+  const indexByKey = new Map<string, number>();
 
   for (const entry of rawItems) {
     if (items.length >= MAX_MENU_DRAFT_ROWS) break;
@@ -252,14 +519,23 @@ function parseVisionPayload(
         ? rec.priceText.trim()
         : undefined;
 
+    const itemCurrencyHint =
+      typeof rec.currency === "string" && rec.currency.trim()
+        ? rec.currency.trim().toUpperCase().slice(0, 6)
+        : rootCurrency;
+
     const rawPriceSource =
       rec.priceMillimes !== undefined
         ? rec.priceMillimes
         : rec.price !== undefined
           ? rec.price
           : priceText;
-    const normalizedPrice = normalizeMillimesValue(rawPriceSource, currency);
-    if (normalizedPrice.currency) currency = normalizedPrice.currency;
+    const normalizedPrice = normalizeMillimesValue(
+      rawPriceSource,
+      itemCurrencyHint,
+    );
+    const itemCurrency = normalizedPrice.currency || itemCurrencyHint;
+    if (itemCurrency) rootCurrency = itemCurrency;
 
     const variants: MenuVariant[] = [];
     if (Array.isArray(rec.variants)) {
@@ -269,7 +545,7 @@ function parseVisionPayload(
         const label = typeof vr.label === "string" ? vr.label.trim() : "";
         const vPrice = normalizeMillimesValue(
           vr.priceMillimes !== undefined ? vr.priceMillimes : vr.price,
-          currency,
+          itemCurrency,
         );
         if (!label || vPrice.priceMillimes === null) continue;
         const parsedVar = MenuVariantSchema.safeParse({
@@ -286,27 +562,75 @@ function parseVisionPayload(
         ? Math.min(...variants.map((v) => v.priceMillimes))
         : null);
 
+    const confidence = parseConfidenceValue(rec.confidence);
+    if (confidence < minConfidence) continue;
+
+    const imageIndex =
+      typeof rec.imageIndex === "number" &&
+      Number.isInteger(rec.imageIndex) &&
+      rec.imageIndex >= 0 &&
+      rec.imageIndex < images.length
+        ? rec.imageIndex
+        : -1;
+    const attributedUrl =
+      (imageIndex >= 0 ? images[imageIndex]?.url : undefined) ?? fallbackImageUrl;
+
+    const language = resolveItemLanguage(
+      rec.language,
+      [name, details].filter(Boolean).join(" "),
+      opts?.menuLanguage,
+    );
+
     const candidate = {
       name: name.slice(0, 200),
       category: category.slice(0, 100),
       ...(details ? { details: details.slice(0, 500) } : {}),
       priceMillimes: finalPriceMillimes,
       ...(priceText ? { priceText: priceText.slice(0, 100) } : {}),
-      currency,
+      currency: itemCurrency,
       ...(variants.length ? { variants } : {}),
-      ...(sourceUrl ? { sourceUrl } : {}),
-      confidence: 0.85,
+      language,
+      ...(attributedUrl
+        ? { sourceUrl: attributedUrl, menuImageUrl: attributedUrl }
+        : {}),
+      confidence,
+      scrapedAt,
     };
 
     const validated = ExtractedMenuItemSchema.safeParse(candidate);
     if (!validated.success) continue;
+
     const key = `${normalizeMultilingualText(validated.data.name)}:${validated.data.priceMillimes}:${validated.data.priceText ?? ""}`;
-    if (seen.has(key)) continue;
-    seen.add(key);
+    const existingIdx = indexByKey.get(key);
+    if (existingIdx !== undefined) {
+      const existing = items[existingIdx];
+      const existingScore =
+        (existing.confidence ?? 0.85) +
+        (existing.details ? 0.05 : 0) +
+        (existing.variants?.length ? 0.05 : 0);
+      const nextScore =
+        (validated.data.confidence ?? 0.85) +
+        (validated.data.details ? 0.05 : 0) +
+        (validated.data.variants?.length ? 0.05 : 0);
+      if (nextScore >= existingScore) {
+        items[existingIdx] = {
+          ...existing,
+          ...validated.data,
+          details: validated.data.details ?? existing.details,
+          variants:
+            validated.data.variants?.length
+              ? validated.data.variants
+              : existing.variants,
+        };
+      }
+      continue;
+    }
+
+    indexByKey.set(key, items.length);
     items.push(validated.data);
   }
 
-  return { items, currency };
+  return { items, currency: rootCurrency };
 }
 
 function buildOpenAiEndpoint(apiBaseUrl?: string): string {
@@ -502,6 +826,73 @@ async function resolveInlineImage(
   return { base64: bytesToBase64(buf), mimeType };
 }
 
+function buildOpenAiContentParts(
+  images: readonly VisionImageInput[],
+  imageDetail: "low" | "high" | "auto",
+  inlinedMap?: Map<number, { base64: string; mimeType: string }>,
+): Array<Record<string, unknown>> {
+  const parts: Array<Record<string, unknown>> = [
+    {
+      type: "text",
+      text: `Extract all visible restaurant/cafe menu items from these ${images.length} photo(s) as JSON. Set imageIndex (0..${Math.max(0, images.length - 1)}) for each item.`,
+    },
+  ];
+  for (let i = 0; i < images.length; i++) {
+    const img = images[i];
+    const inlined = inlinedMap?.get(i);
+    const dataUrl = inlined
+      ? `data:${inlined.mimeType};base64,${inlined.base64}`
+      : img.base64
+        ? `data:${img.mimeType || "image/jpeg"};base64,${img.base64}`
+        : img.url;
+    if (!dataUrl) continue;
+    parts.push({
+      type: "image_url",
+      image_url: {
+        url: dataUrl,
+        detail: imageDetail,
+      },
+    });
+  }
+  return parts;
+}
+
+const USES_MAX_COMPLETION_TOKENS_RE = /^(?:gpt-[5-9]|o[1-9])/i;
+const OMIT_TEMPERATURE_RE = /^o[1-9]/i;
+
+export function buildOpenAiChatBody(
+  model: string,
+  messages: Array<Record<string, unknown>>,
+  opts?: {
+    maxTokens?: number;
+    useJsonFormat?: boolean;
+    omitTemperature?: boolean;
+    forceMaxCompletionTokens?: boolean;
+    extra?: Record<string, unknown>;
+  },
+): Record<string, unknown> {
+  const maxTokens = opts?.maxTokens ?? 4096;
+  const useCompletionTokens =
+    opts?.forceMaxCompletionTokens ?? USES_MAX_COMPLETION_TOKENS_RE.test(model.trim());
+  const body: Record<string, unknown> = {
+    model,
+    messages,
+    ...(opts?.extra ?? {}),
+  };
+  if (useCompletionTokens) {
+    body.max_completion_tokens = maxTokens;
+  } else {
+    body.max_tokens = maxTokens;
+  }
+  if (!opts?.omitTemperature && !OMIT_TEMPERATURE_RE.test(model.trim())) {
+    body.temperature = 0;
+  }
+  if (opts?.useJsonFormat) {
+    body.response_format = { type: "json_object" };
+  }
+  return body;
+}
+
 export async function extractMenuWithVision(
   images: readonly (string | VisionImageInput)[],
   opts?: VisionMenuOptions,
@@ -543,6 +934,8 @@ export async function extractMenuWithVision(
       ok: false,
       skipped: true,
       provider: config.provider,
+      model: config.model,
+      photosAnalyzed: 0,
       items: [],
       currency: defaultCurrency,
       diagnostics,
@@ -552,43 +945,154 @@ export async function extractMenuWithVision(
   const fetchImpl = opts?.fetch ?? globalThis.fetch;
   const timeoutMs = opts?.timeoutMs ?? DEFAULT_TIMEOUT_MS;
   const signal = AbortSignal.timeout(timeoutMs);
+  const systemPrompt = buildVisionSystemPrompt(defaultCurrency, opts?.menuLanguage);
+  let photosAnalyzed = normalizedImages.length;
 
   let rawModelText = "";
   try {
     if (config.provider === "openai") {
-      const endpoint = buildOpenAiEndpoint(opts?.apiBaseUrl);
-      const content: Array<Record<string, unknown>> = [
-        { type: "text", text: "Extract all menu items from these images as JSON." },
-        ...normalizedImages.map((img) => ({
-          type: "image_url",
-          image_url: {
-            url: img.base64
-              ? `data:${img.mimeType || "image/jpeg"};base64,${img.base64}`
-              : img.url,
-          },
-        })),
-      ];
-      const response = await fetchImpl(endpoint, {
-        method: "POST",
-        signal,
-        headers: {
-          "Content-Type": "application/json",
-          Authorization: `Bearer ${config.apiKey}`,
-        },
-        body: JSON.stringify({
-          model: config.model,
-          response_format: { type: "json_object" },
-          messages: [
-            { role: "system", content: VISION_SYSTEM_PROMPT },
+      const endpoint = buildOpenAiEndpoint(config.apiBaseUrl);
+      const imageDetail = opts?.imageDetail ?? "high";
+      const headers: Record<string, string> = {
+        "Content-Type": "application/json",
+      };
+      if (config.apiKey) {
+        headers.Authorization = `Bearer ${config.apiKey}`;
+      }
+
+      let inlinedMap: Map<number, { base64: string; mimeType: string }> | undefined;
+      if (opts?.inlineImages) {
+        inlinedMap = new Map();
+        for (let i = 0; i < normalizedImages.length; i++) {
+          const resolved = await resolveInlineImage(
+            normalizedImages[i],
+            fetchImpl,
+            signal,
+            opts?.resolveDns,
+            diagnostics,
+          );
+          if (resolved) inlinedMap.set(i, resolved);
+        }
+        photosAnalyzed = inlinedMap.size;
+        if (inlinedMap.size === 0) {
+          diagnostics.push({
+            stage: "vision",
+            code: "vision_no_valid_images",
+            message: "OpenAI Vision aborted: no valid images could be resolved.",
+            recoverable: true,
+          });
+          return {
+            ok: false,
+            skipped: false,
+            provider: config.provider,
+            model: config.model,
+            photosAnalyzed: 0,
+            items: [],
+            currency: defaultCurrency,
+            diagnostics,
+          };
+        }
+      }
+
+      const sendOpenAiRequest = async (
+        useJsonFormat: boolean,
+        inlineOverride?: Map<number, { base64: string; mimeType: string }>,
+        compat?: { omitTemperature?: boolean; forceMaxCompletionTokens?: boolean },
+      ) => {
+        const content = buildOpenAiContentParts(
+          normalizedImages,
+          imageDetail,
+          inlineOverride ?? inlinedMap,
+        );
+        const body = buildOpenAiChatBody(
+          config.model,
+          [
+            { role: "system", content: systemPrompt },
             { role: "user", content },
           ],
-        }),
-      });
+          {
+            maxTokens: 4096,
+            useJsonFormat,
+            omitTemperature: compat?.omitTemperature,
+            forceMaxCompletionTokens: compat?.forceMaxCompletionTokens,
+          },
+        );
+        return fetchImpl(endpoint, {
+          method: "POST",
+          signal,
+          headers,
+          body: JSON.stringify(body),
+        });
+      };
+
+      let response = await sendOpenAiRequest(true);
+
+      // Graceful recovery on HTTP 400:
+      // 1) Inline remote image URLs if upstream OpenAI couldn't download them.
+      // 2) Drop response_format, temperature, or switch max_completion_tokens if rejected by model/endpoint.
+      if (response.status === 400) {
+        const errBody = await response.text().catch(() => "");
+        const needsInlineRetry =
+          !opts?.inlineImages &&
+          normalizedImages.some((img) => Boolean(img.url) && !img.base64) &&
+          /image|download|url|fetch|invalid_image/i.test(errBody);
+        const needsNoJsonFormatRetry =
+          /response_format|json_object/i.test(errBody);
+        const needsNoTempRetry = /temperature/i.test(errBody);
+        const needsMaxCompletionRetry =
+          /max_tokens|max_completion_tokens/i.test(errBody);
+
+        const compat = {
+          omitTemperature: needsNoTempRetry,
+          forceMaxCompletionTokens: needsMaxCompletionRetry
+            ? !USES_MAX_COMPLETION_TOKENS_RE.test(config.model.trim())
+            : undefined,
+        };
+
+        if (needsInlineRetry) {
+          const fallbackInlined = new Map<
+            number,
+            { base64: string; mimeType: string }
+          >();
+          for (let i = 0; i < normalizedImages.length; i++) {
+            const resolved = await resolveInlineImage(
+              normalizedImages[i],
+              fetchImpl,
+              signal,
+              opts?.resolveDns,
+              diagnostics,
+            );
+            if (resolved) fallbackInlined.set(i, resolved);
+          }
+          if (fallbackInlined.size > 0) {
+            photosAnalyzed = fallbackInlined.size;
+            response = await sendOpenAiRequest(
+              !needsNoJsonFormatRetry,
+              fallbackInlined,
+              compat,
+            );
+          }
+        } else if (
+          needsNoJsonFormatRetry ||
+          needsNoTempRetry ||
+          needsMaxCompletionRetry
+        ) {
+          response = await sendOpenAiRequest(
+            !needsNoJsonFormatRetry,
+            undefined,
+            compat,
+          );
+        }
+      }
+
       if (!response.ok) {
         await response.body?.cancel().catch(() => {});
         diagnostics.push({
           stage: "vision",
-          code: response.status === 429 ? "http_429_rate_limited" : `vision_http_${response.status}`,
+          code:
+            response.status === 429
+              ? "http_429_rate_limited"
+              : `vision_http_${response.status}`,
           message: `OpenAI Vision returned HTTP ${response.status}.`,
           recoverable: response.status === 429 || response.status >= 500,
         });
@@ -596,20 +1100,23 @@ export async function extractMenuWithVision(
           ok: false,
           skipped: false,
           provider: config.provider,
+          model: config.model,
+          photosAnalyzed,
           items: [],
           currency: defaultCurrency,
           diagnostics,
         };
       }
       const data = (await response.json()) as {
-        choices?: Array<{ message?: { content?: string } }>;
+        choices?: Array<{ message?: { content?: string | Array<{ text?: string }> } }>;
       };
-      rawModelText = data.choices?.[0]?.message?.content ?? "";
+      const rawChoice = data.choices?.[0]?.message?.content;
+      rawModelText = Array.isArray(rawChoice)
+        ? rawChoice.map((part) => part.text ?? "").join("\n")
+        : rawChoice ?? "";
     } else if (config.provider === "gemini") {
-      const endpoint = buildGeminiEndpoint(config.model, opts?.apiBaseUrl);
-      const parts: Array<Record<string, unknown>> = [
-        { text: VISION_SYSTEM_PROMPT },
-      ];
+      const endpoint = buildGeminiEndpoint(config.model, config.apiBaseUrl);
+      const parts: Array<Record<string, unknown>> = [{ text: systemPrompt }];
       for (const img of normalizedImages) {
         const inline = await resolveInlineImage(
           img,
@@ -624,6 +1131,7 @@ export async function extractMenuWithVision(
           });
         }
       }
+      photosAnalyzed = Math.max(0, parts.length - 1);
       if (parts.length <= 1) {
         diagnostics.push({
           stage: "vision",
@@ -635,6 +1143,8 @@ export async function extractMenuWithVision(
           ok: false,
           skipped: false,
           provider: config.provider,
+          model: config.model,
+          photosAnalyzed: 0,
           items: [],
           currency: defaultCurrency,
           diagnostics,
@@ -656,7 +1166,10 @@ export async function extractMenuWithVision(
         await response.body?.cancel().catch(() => {});
         diagnostics.push({
           stage: "vision",
-          code: response.status === 429 ? "http_429_rate_limited" : `vision_http_${response.status}`,
+          code:
+            response.status === 429
+              ? "http_429_rate_limited"
+              : `vision_http_${response.status}`,
           message: `Gemini Vision returned HTTP ${response.status}.`,
           recoverable: response.status === 429 || response.status >= 500,
         });
@@ -664,6 +1177,8 @@ export async function extractMenuWithVision(
           ok: false,
           skipped: false,
           provider: config.provider,
+          model: config.model,
+          photosAnalyzed,
           items: [],
           currency: defaultCurrency,
           diagnostics,
@@ -680,7 +1195,7 @@ export async function extractMenuWithVision(
           .join("\n") ?? "";
     } else {
       // Anthropic
-      const endpoint = buildAnthropicEndpoint(opts?.apiBaseUrl);
+      const endpoint = buildAnthropicEndpoint(config.apiBaseUrl);
       const content: Array<Record<string, unknown>> = [
         ...normalizedImages.map((img) => ({
           type: "image",
@@ -711,7 +1226,7 @@ export async function extractMenuWithVision(
         body: JSON.stringify({
           model: config.model,
           max_tokens: 4096,
-          system: VISION_SYSTEM_PROMPT,
+          system: systemPrompt,
           messages: [{ role: "user", content }],
         }),
       });
@@ -719,7 +1234,10 @@ export async function extractMenuWithVision(
         await response.body?.cancel().catch(() => {});
         diagnostics.push({
           stage: "vision",
-          code: response.status === 429 ? "http_429_rate_limited" : `vision_http_${response.status}`,
+          code:
+            response.status === 429
+              ? "http_429_rate_limited"
+              : `vision_http_${response.status}`,
           message: `Anthropic Vision returned HTTP ${response.status}.`,
           recoverable: response.status === 429 || response.status >= 500,
         });
@@ -727,6 +1245,8 @@ export async function extractMenuWithVision(
           ok: false,
           skipped: false,
           provider: config.provider,
+          model: config.model,
+          photosAnalyzed,
           items: [],
           currency: defaultCurrency,
           diagnostics,
@@ -757,17 +1277,18 @@ export async function extractMenuWithVision(
       ok: false,
       skipped: false,
       provider: config.provider,
+      model: config.model,
+      photosAnalyzed,
       items: [],
       currency: defaultCurrency,
       diagnostics,
     };
   }
 
-  const parsed = parseVisionPayload(
-    rawModelText,
-    defaultCurrency,
-    normalizedImages[0]?.url,
-  );
+  const parsed = parseVisionPayload(rawModelText, defaultCurrency, normalizedImages, {
+    menuLanguage: opts?.menuLanguage,
+    minConfidence: opts?.minConfidence,
+  });
   if (parsed.items.length === 0) {
     diagnostics.push({
       stage: "vision",
@@ -781,8 +1302,671 @@ export async function extractMenuWithVision(
     ok: parsed.items.length > 0,
     skipped: false,
     provider: config.provider,
+    model: config.model,
+    photosAnalyzed,
     items: parsed.items,
     currency: parsed.currency,
     diagnostics,
   };
+}
+
+export interface TextMenuLlmOptions extends VisionMenuOptions {
+  sourceUrl?: string;
+  sourceLabel?: string;
+}
+
+export interface TextMenuLlmResult {
+  ok: boolean;
+  skipped: boolean;
+  provider?: VisionProvider;
+  model?: string;
+  items: ExtractedMenuItem[];
+  currency: string;
+  diagnostics: ExtractionDiagnostic[];
+}
+
+export async function structureMenuTextWithLlm(
+  rawText: string,
+  opts?: TextMenuLlmOptions,
+): Promise<TextMenuLlmResult> {
+  const defaultCurrency = (opts?.defaultCurrency || "TND").toUpperCase();
+  const diagnostics: ExtractionDiagnostic[] = [];
+  const trimmed = rawText.trim();
+
+  if (trimmed.length < 10) {
+    return {
+      ok: false,
+      skipped: true,
+      items: [],
+      currency: defaultCurrency,
+      diagnostics,
+    };
+  }
+
+  const config = resolveVisionConfig(opts);
+  if (!config) {
+    diagnostics.push({
+      stage: "text_llm",
+      code: "vision_no_api_key",
+      message: "Text LLM menu structuring skipped: no API key configured.",
+      recoverable: true,
+    });
+    return {
+      ok: false,
+      skipped: true,
+      items: [],
+      currency: defaultCurrency,
+      diagnostics,
+    };
+  }
+
+  const fetchImpl = opts?.fetch ?? globalThis.fetch;
+  const timeoutMs = opts?.timeoutMs ?? DEFAULT_TIMEOUT_MS;
+  const signal = AbortSignal.timeout(timeoutMs);
+  const systemPrompt = buildVisionSystemPrompt(defaultCurrency, opts?.menuLanguage);
+  const clippedText = trimmed.slice(0, 18_000);
+  const userMessage = `Extract and structure all restaurant/cafe menu items from this raw OCR / webpage text as JSON. Fix obvious OCR spacing/column breaks without inventing dishes or prices.\n\nSource: ${opts?.sourceLabel || opts?.sourceUrl || "menu text"}\n\n---\n${clippedText}`;
+
+  let rawModelText = "";
+  try {
+    if (config.provider === "openai") {
+      const endpoint = buildOpenAiEndpoint(config.apiBaseUrl);
+      const headers: Record<string, string> = {
+        "Content-Type": "application/json",
+      };
+      if (config.apiKey) {
+        headers.Authorization = `Bearer ${config.apiKey}`;
+      }
+
+      const sendRequest = (
+        useJsonFormat: boolean,
+        compat?: { omitTemperature?: boolean; forceMaxCompletionTokens?: boolean },
+      ) => {
+        const body = buildOpenAiChatBody(
+          config.model,
+          [
+            { role: "system", content: systemPrompt },
+            { role: "user", content: userMessage },
+          ],
+          {
+            maxTokens: 4096,
+            useJsonFormat,
+            omitTemperature: compat?.omitTemperature,
+            forceMaxCompletionTokens: compat?.forceMaxCompletionTokens,
+          },
+        );
+        return fetchImpl(endpoint, {
+          method: "POST",
+          signal,
+          headers,
+          body: JSON.stringify(body),
+        });
+      };
+
+      let response = await sendRequest(true);
+      if (response.status === 400) {
+        const errBody = await response.text().catch(() => "");
+        const dropJson = /response_format|json_object/i.test(errBody);
+        const dropTemp = /temperature/i.test(errBody);
+        const flipTokens = /max_tokens|max_completion_tokens/i.test(errBody);
+        if (dropJson || dropTemp || flipTokens) {
+          response = await sendRequest(!dropJson, {
+            omitTemperature: dropTemp,
+            forceMaxCompletionTokens: flipTokens
+              ? !USES_MAX_COMPLETION_TOKENS_RE.test(config.model.trim())
+              : undefined,
+          });
+        }
+      }
+      if (!response.ok) {
+        await response.body?.cancel().catch(() => {});
+        diagnostics.push({
+          stage: "text_llm",
+          code:
+            response.status === 429
+              ? "http_429_rate_limited"
+              : `text_llm_http_${response.status}`,
+          message: `OpenAI text structuring returned HTTP ${response.status}.`,
+          recoverable: response.status === 429 || response.status >= 500,
+        });
+        return {
+          ok: false,
+          skipped: false,
+          provider: config.provider,
+          model: config.model,
+          items: [],
+          currency: defaultCurrency,
+          diagnostics,
+        };
+      }
+      const data = (await response.json()) as {
+        choices?: Array<{ message?: { content?: string | Array<{ text?: string }> } }>;
+      };
+      const rawChoice = data.choices?.[0]?.message?.content;
+      rawModelText = Array.isArray(rawChoice)
+        ? rawChoice.map((part) => part.text ?? "").join("\n")
+        : rawChoice ?? "";
+    } else if (config.provider === "gemini") {
+      const endpoint = buildGeminiEndpoint(config.model, config.apiBaseUrl);
+      const response = await fetchImpl(endpoint, {
+        method: "POST",
+        signal,
+        headers: {
+          "Content-Type": "application/json",
+          "x-goog-api-key": config.apiKey,
+        },
+        body: JSON.stringify({
+          contents: [
+            {
+              role: "user",
+              parts: [{ text: `${systemPrompt}\n\n${userMessage}` }],
+            },
+          ],
+          generationConfig: { responseMimeType: "application/json" },
+        }),
+      });
+      if (!response.ok) {
+        await response.body?.cancel().catch(() => {});
+        diagnostics.push({
+          stage: "text_llm",
+          code:
+            response.status === 429
+              ? "http_429_rate_limited"
+              : `text_llm_http_${response.status}`,
+          message: `Gemini text structuring returned HTTP ${response.status}.`,
+          recoverable: response.status === 429 || response.status >= 500,
+        });
+        return {
+          ok: false,
+          skipped: false,
+          provider: config.provider,
+          model: config.model,
+          items: [],
+          currency: defaultCurrency,
+          diagnostics,
+        };
+      }
+      const data = (await response.json()) as {
+        candidates?: Array<{ content?: { parts?: Array<{ text?: string }> } }>;
+      };
+      rawModelText =
+        data.candidates?.[0]?.content?.parts
+          ?.map((p) => p.text ?? "")
+          .join("\n") ?? "";
+    } else {
+      const endpoint = buildAnthropicEndpoint(config.apiBaseUrl);
+      const response = await fetchImpl(endpoint, {
+        method: "POST",
+        signal,
+        headers: {
+          "Content-Type": "application/json",
+          "x-api-key": config.apiKey,
+          "anthropic-version": "2023-06-01",
+        },
+        body: JSON.stringify({
+          model: config.model,
+          max_tokens: 4096,
+          system: systemPrompt,
+          messages: [{ role: "user", content: userMessage }],
+        }),
+      });
+      if (!response.ok) {
+        await response.body?.cancel().catch(() => {});
+        diagnostics.push({
+          stage: "text_llm",
+          code:
+            response.status === 429
+              ? "http_429_rate_limited"
+              : `text_llm_http_${response.status}`,
+          message: `Anthropic text structuring returned HTTP ${response.status}.`,
+          recoverable: response.status === 429 || response.status >= 500,
+        });
+        return {
+          ok: false,
+          skipped: false,
+          provider: config.provider,
+          model: config.model,
+          items: [],
+          currency: defaultCurrency,
+          diagnostics,
+        };
+      }
+      const data = (await response.json()) as {
+        content?: Array<{ type?: string; text?: string }>;
+      };
+      rawModelText =
+        data.content
+          ?.filter((b) => b.type === "text")
+          .map((b) => b.text ?? "")
+          .join("\n") ?? "";
+    }
+  } catch (error) {
+    const isTimeout =
+      error instanceof Error &&
+      (error.name === "TimeoutError" || error.name === "AbortError");
+    const rawMsg =
+      error instanceof Error ? error.message : "Text LLM structuring failed.";
+    diagnostics.push({
+      stage: "text_llm",
+      code: isTimeout ? "text_llm_timeout" : "text_llm_network_error",
+      message: redactSecret(rawMsg, config.apiKey),
+      recoverable: true,
+    });
+    return {
+      ok: false,
+      skipped: false,
+      provider: config.provider,
+      model: config.model,
+      items: [],
+      currency: defaultCurrency,
+      diagnostics,
+    };
+  }
+
+  const fakeImages: VisionImageInput[] = opts?.sourceUrl
+    ? [{ url: opts.sourceUrl }]
+    : [];
+  const parsed = parseVisionPayload(rawModelText, defaultCurrency, fakeImages, {
+    menuLanguage: opts?.menuLanguage,
+    minConfidence: opts?.minConfidence,
+  });
+
+  return {
+    ok: parsed.items.length > 0,
+    skipped: false,
+    provider: config.provider,
+    model: config.model,
+    items: parsed.items,
+    currency: parsed.currency,
+    diagnostics,
+  };
+}
+
+export interface HybridMenuOptions extends VisionMenuOptions {
+  ocrRunner?: (imageUrl: string) => Promise<string>;
+  escalateBelowConfidence?: number;
+  minOcrItemsBeforeSkipVision?: number;
+  skipVision?: boolean;
+}
+
+export type HybridStrategyUsed =
+  | "ocr_only"
+  | "ocr_plus_text_llm"
+  | "hybrid_escalated_vision"
+  | "vision_only"
+  | "none";
+
+export interface HybridMenuResult {
+  ok: boolean;
+  items: ExtractedMenuItem[];
+  currency: string;
+  provider?: VisionProvider;
+  model?: string;
+  strategyUsed: HybridStrategyUsed;
+  ocrPhotosProcessed: number;
+  textLlmCalls: number;
+  visionPhotosAnalyzed: number;
+  diagnostics: ExtractionDiagnostic[];
+}
+
+function mergeDedupedMenuItems(
+  lists: readonly (readonly ExtractedMenuItem[])[],
+): ExtractedMenuItem[] {
+  const out: ExtractedMenuItem[] = [];
+  const idxByKey = new Map<string, number>();
+
+  for (const list of lists) {
+    for (const item of list) {
+      if (out.length >= MAX_MENU_DRAFT_ROWS) break;
+      const priceKey =
+        item.priceMillimes !== null && item.priceMillimes !== undefined
+          ? String(item.priceMillimes)
+          : `text:${normalizeMultilingualText(item.priceText ?? "")}`;
+      const key = `${normalizeMultilingualText(item.name)}:${priceKey}`;
+      const existingIdx = idxByKey.get(key);
+      if (existingIdx !== undefined) {
+        const existing = out[existingIdx];
+        const existingScore =
+          (existing.confidence ?? 0.75) +
+          (existing.details ? 0.05 : 0) +
+          (existing.variants?.length ? 0.05 : 0);
+        const nextScore =
+          (item.confidence ?? 0.75) +
+          (item.details ? 0.05 : 0) +
+          (item.variants?.length ? 0.05 : 0);
+        if (nextScore >= existingScore) {
+          out[existingIdx] = {
+            ...existing,
+            ...item,
+            details: item.details ?? existing.details,
+            menuImageUrl: item.menuImageUrl ?? existing.menuImageUrl,
+            variants: item.variants?.length ? item.variants : existing.variants,
+          };
+        }
+        continue;
+      }
+      idxByKey.set(key, out.length);
+      out.push(item);
+    }
+  }
+  return out;
+}
+
+export async function extractMenuHybrid(
+  images: readonly (string | VisionImageInput)[],
+  opts?: HybridMenuOptions,
+): Promise<HybridMenuResult> {
+  const defaultCurrency = (opts?.defaultCurrency || "TND").toUpperCase();
+  const maxImages = Math.max(1, Math.min(opts?.maxImages ?? DEFAULT_MAX_IMAGES, 8));
+  const normalizedImages = images
+    .map(normalizeImageInput)
+    .filter((img): img is VisionImageInput => img !== null)
+    .slice(0, maxImages);
+
+  const diagnostics: ExtractionDiagnostic[] = [];
+  let currency = defaultCurrency;
+  let ocrPhotosProcessed = 0;
+  let textLlmCalls = 0;
+  let visionPhotosAnalyzed = 0;
+
+  if (normalizedImages.length === 0) {
+    return {
+      ok: false,
+      items: [],
+      currency,
+      strategyUsed: "none",
+      ocrPhotosProcessed: 0,
+      textLlmCalls: 0,
+      visionPhotosAnalyzed: 0,
+      diagnostics,
+    };
+  }
+
+  const config = resolveVisionConfig(opts);
+  const escalateBelowConfidence = opts?.escalateBelowConfidence ?? 0.75;
+  const minOcrItems = opts?.minOcrItemsBeforeSkipVision ?? 2;
+
+  const ocrDeterministicItems: ExtractedMenuItem[] = [];
+  const textLlmItems: ExtractedMenuItem[] = [];
+  const imagesNeedingVision: VisionImageInput[] = [];
+  const scrapedAt = new Date().toISOString();
+
+  // Stage 1: Free internal OCR (local Node / Sidecar / injected runner)
+  if (opts?.ocrRunner) {
+    const rawOcrBlocks: Array<{ image: VisionImageInput; text: string }> = [];
+
+    for (const img of normalizedImages) {
+      const target = img.base64
+        ? `data:${img.mimeType || "image/jpeg"};base64,${img.base64}`
+        : img.url || "";
+      if (!target) continue;
+
+      let ocrText = "";
+      try {
+        ocrText = (await opts.ocrRunner(target))?.trim() || "";
+        ocrPhotosProcessed += 1;
+      } catch (err) {
+        diagnostics.push({
+          stage: "ocr",
+          code: "ocr_runner_failed",
+          message:
+            err instanceof Error
+              ? err.message.slice(0, 300)
+              : "Internal OCR runner failed.",
+          recoverable: true,
+        });
+      }
+
+      if (ocrText.length >= 20) {
+        rawOcrBlocks.push({ image: img, text: ocrText });
+        const detItems = parseMenuTextToItems(ocrText, {
+          defaultCurrency: currency,
+          allowBare: currency === "TND",
+        });
+        for (const item of detItems) {
+          ocrDeterministicItems.push({
+            ...item,
+            ...(img.url ? { sourceUrl: img.url, menuImageUrl: img.url } : {}),
+            confidence: 0.72,
+            scrapedAt,
+          });
+        }
+      } else {
+        // OCR couldn't read enough text -> candidate for Vision escalation
+        imagesNeedingVision.push(img);
+      }
+    }
+
+    // Stage 2: Cheap text-only LLM structuring on raw OCR text (10x cheaper than Vision!)
+    if (rawOcrBlocks.length > 0 && config) {
+      const combinedText = rawOcrBlocks
+        .map(
+          (block, idx) =>
+            `[Photo ${idx}${block.image.url ? ` (${block.image.url})` : ""}]\n${block.text}`,
+        )
+        .join("\n\n");
+      textLlmCalls += 1;
+      const textRes = await structureMenuTextWithLlm(combinedText, {
+        ...opts,
+        defaultCurrency: currency,
+        sourceUrl: rawOcrBlocks[0]?.image.url,
+        sourceLabel: `${rawOcrBlocks.length} OCR menu photo(s)`,
+      });
+      diagnostics.push(...textRes.diagnostics);
+      if (textRes.ok && textRes.items.length > 0) {
+        currency = textRes.currency || currency;
+        textLlmItems.push(...textRes.items);
+      } else if (ocrDeterministicItems.length < minOcrItems) {
+        // Text LLM couldn't salvage messy OCR -> escalate those photos to Vision
+        for (const block of rawOcrBlocks) {
+          imagesNeedingVision.push(block.image);
+        }
+      }
+    } else if (rawOcrBlocks.length > 0 && ocrDeterministicItems.length < minOcrItems) {
+      for (const block of rawOcrBlocks) {
+        imagesNeedingVision.push(block.image);
+      }
+    }
+  } else {
+    // No internal OCR runner available -> all images go to Vision
+    imagesNeedingVision.push(...normalizedImages);
+  }
+
+  const preVisionItems = mergeDedupedMenuItems([
+    textLlmItems,
+    ocrDeterministicItems,
+  ]);
+  const preVisionAvgConf =
+    preVisionItems.length > 0
+      ? preVisionItems.reduce((sum, i) => sum + (i.confidence ?? 0.75), 0) /
+        preVisionItems.length
+      : 0;
+
+  const shouldEscalateToVision =
+    !opts?.skipVision &&
+    Boolean(config) &&
+    (imagesNeedingVision.length > 0 ||
+      preVisionItems.length < minOcrItems ||
+      preVisionAvgConf < escalateBelowConfidence);
+
+  const visionItems: ExtractedMenuItem[] = [];
+  let visionProvider = config?.provider;
+  let visionModel = config?.model;
+
+  // Stage 3: Selective Vision LLM escalation (only when OCR + Text LLM wasn't enough)
+  if (shouldEscalateToVision) {
+    const escalationImages =
+      imagesNeedingVision.length > 0 ? imagesNeedingVision : normalizedImages;
+    const visionRes = await extractMenuWithVision(escalationImages, {
+      ...opts,
+      defaultCurrency: currency,
+      maxImages,
+    });
+    diagnostics.push(...visionRes.diagnostics);
+    visionPhotosAnalyzed = visionRes.photosAnalyzed ?? 0;
+    visionProvider = visionRes.provider ?? visionProvider;
+    visionModel = visionRes.model ?? visionModel;
+    if (visionRes.ok && visionRes.items.length > 0) {
+      currency = visionRes.currency || currency;
+      visionItems.push(...visionRes.items);
+    }
+  }
+
+  const finalItems = mergeDedupedMenuItems([
+    visionItems,
+    textLlmItems,
+    ocrDeterministicItems,
+  ]);
+
+  let strategyUsed: HybridStrategyUsed = "none";
+  if (visionPhotosAnalyzed > 0 && ocrPhotosProcessed > 0) {
+    strategyUsed = "hybrid_escalated_vision";
+  } else if (visionPhotosAnalyzed > 0) {
+    strategyUsed = "vision_only";
+  } else if (textLlmCalls > 0 && textLlmItems.length > 0) {
+    strategyUsed = "ocr_plus_text_llm";
+  } else if (ocrDeterministicItems.length > 0) {
+    strategyUsed = "ocr_only";
+  }
+
+  return {
+    ok: finalItems.length > 0,
+    items: finalItems,
+    currency,
+    provider: visionProvider,
+    model: visionModel,
+    strategyUsed,
+    ocrPhotosProcessed,
+    textLlmCalls,
+    visionPhotosAnalyzed,
+    diagnostics,
+  };
+}
+
+export interface OpenAiConnectionTestResult {
+  ok: boolean;
+  provider: VisionProvider | null;
+  model: string;
+  endpoint: string;
+  httpStatus?: number;
+  message: string;
+  latencyMs: number;
+}
+
+export async function testOpenAiConnection(
+  opts?: VisionMenuOptions,
+): Promise<OpenAiConnectionTestResult> {
+  const startedAt = Date.now();
+  const config = resolveVisionConfig(opts);
+  if (!config) {
+    return {
+      ok: false,
+      provider: null,
+      model: opts?.model || DEFAULT_MODELS.openai,
+      endpoint: "https://api.openai.com/v1/chat/completions",
+      message:
+        "No API key configured. Paste your OpenAI API key (sk-...) or set OPENAI_API_KEY in server secrets.",
+      latencyMs: 0,
+    };
+  }
+
+  const fetchImpl = opts?.fetch ?? globalThis.fetch;
+  const endpoint = buildOpenAiEndpoint(config.apiBaseUrl);
+  const headers: Record<string, string> = {
+    "Content-Type": "application/json",
+  };
+  if (config.apiKey) {
+    headers.Authorization = `Bearer ${config.apiKey}`;
+  }
+
+  try {
+    const sendPing = (compat?: {
+      omitTemperature?: boolean;
+      forceMaxCompletionTokens?: boolean;
+    }) =>
+      fetchImpl(endpoint, {
+        method: "POST",
+        signal: AbortSignal.timeout(opts?.timeoutMs ?? 15_000),
+        headers,
+        body: JSON.stringify(
+          buildOpenAiChatBody(
+            config.model,
+            [{ role: "user", content: 'Reply with JSON: {"ok":true}' }],
+            {
+              maxTokens: 32,
+              useJsonFormat: false,
+              omitTemperature: compat?.omitTemperature,
+              forceMaxCompletionTokens: compat?.forceMaxCompletionTokens,
+            },
+          ),
+        ),
+      });
+
+    let res = await sendPing();
+    if (res.status === 400) {
+      const errBody = await res.text().catch(() => "");
+      const dropTemp = /temperature/i.test(errBody);
+      const flipTokens = /max_tokens|max_completion_tokens/i.test(errBody);
+      if (dropTemp || flipTokens) {
+        res = await sendPing({
+          omitTemperature: dropTemp,
+          forceMaxCompletionTokens: flipTokens
+            ? !USES_MAX_COMPLETION_TOKENS_RE.test(config.model.trim())
+            : undefined,
+        });
+      } else {
+        return {
+          ok: false,
+          provider: config.provider,
+          model: config.model,
+          endpoint,
+          httpStatus: 400,
+          message: redactSecret(
+            `OpenAI returned HTTP 400: ${errBody.slice(0, 240)}`,
+            config.apiKey,
+          ),
+          latencyMs: Math.max(0, Date.now() - startedAt),
+        };
+      }
+    }
+
+    if (!res.ok) {
+      const errBody = await res.text().catch(() => "");
+      return {
+        ok: false,
+        provider: config.provider,
+        model: config.model,
+        endpoint,
+        httpStatus: res.status,
+        message: redactSecret(
+          `OpenAI returned HTTP ${res.status}${errBody ? `: ${errBody.slice(0, 240)}` : "."}`,
+          config.apiKey,
+        ),
+        latencyMs: Math.max(0, Date.now() - startedAt),
+      };
+    }
+
+    await res.body?.cancel().catch(() => {});
+    return {
+      ok: true,
+      provider: config.provider,
+      model: config.model,
+      endpoint,
+      httpStatus: res.status,
+      message: `Connected to ${config.model} successfully.`,
+      latencyMs: Math.max(0, Date.now() - startedAt),
+    };
+  } catch (err) {
+    return {
+      ok: false,
+      provider: config.provider,
+      model: config.model,
+      endpoint,
+      message: redactSecret(
+        err instanceof Error ? err.message : "Connection test failed.",
+        config.apiKey,
+      ),
+      latencyMs: Math.max(0, Date.now() - startedAt),
+    };
+  }
 }

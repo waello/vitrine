@@ -49,8 +49,12 @@ import {
   type DiscoveredLink,
 } from "../extractors/linkinbio";
 import { extractMapsLink } from "../extractors/maps";
+import { resolveInternalOcrRunner } from "../extractors/ocr-node";
 import { extractTikTokLink } from "../extractors/tiktok";
-import { extractMenuWithVision } from "../extractors/vision-menu";
+import {
+  extractMenuHybrid,
+  extractMenuWithVision,
+} from "../extractors/vision-menu";
 
 const DEFAULT_TIMEOUT_MS = 25_000;
 const MAX_HTML_BYTES = 1_600_000;
@@ -190,9 +194,13 @@ function collectSecretTokens(opts?: TransportOptions): string[] {
     env?.VITRINE_IG_SESSIONID,
     env?.GOOGLE_PLACES_API_KEY,
     env?.VITRINE_SIDECAR_TOKEN,
+    env?.VITRINE_VISION_API_KEY,
     env?.GEMINI_API_KEY,
     env?.OPENAI_API_KEY,
     env?.ANTHROPIC_API_KEY,
+    ...collectUrlSecrets(opts?.visionBaseUrl),
+    ...collectUrlSecrets(env?.VITRINE_VISION_BASE_URL),
+    ...collectUrlSecrets(env?.OPENAI_BASE_URL),
     ...collectUrlSecrets(opts?.socialProxyUrl),
     ...collectUrlSecrets(env?.VITRINE_SOCIAL_PROXY_URL),
     ...collectUrlSecrets(opts?.sidecarUrl),
@@ -2352,43 +2360,137 @@ export async function extractSource(
       ...(platform === "google_maps" ? [...venue.gallery, ...venue.photos] : []),
     ]);
 
-    if (venue.menu.length === 0 && allCandidateImages.length > 0 && Date.now() < deadlineAt) {
-      // 1. OCR ONLY when opts?.enableOcr === true (NEVER call ocrRunner when enableOcr === false or undefined!)
-      if (opts?.enableOcr === true) {
-        attemptedStrategies.push("enrich_ocr_menu");
-        const ocrItems = await runOcrOnCandidateImages(
-          allCandidateImages,
-          venue.currency,
-          deadlineAt,
-          opts,
-          diagnostics,
-          secrets,
-        );
-        if (ocrItems.length > 0) {
-          venue.menu = ocrItems.slice(0, MAX_MENU_ITEMS);
-        }
-      }
+    const hasVisionTarget = Boolean(
+      opts?.visionApiKey?.trim() || opts?.visionBaseUrl?.trim(),
+    );
+    const useHybridMode = opts?.extractionMode === "hybrid";
+    const shouldRunPhotoStep =
+      allCandidateImages.length > 0 &&
+      Date.now() < deadlineAt &&
+      (venue.menu.length === 0 ||
+        (opts?.visionPreferExtraction === true &&
+          (hasVisionTarget || useHybridMode)));
 
-      // 2. Vision LLM fallback when menu is still empty and visionApiKey is configured
-      if (
-        venue.menu.length === 0 &&
-        Boolean(opts?.visionApiKey?.trim()) &&
-        Date.now() < deadlineAt
-      ) {
-        attemptedStrategies.push("enrich_vision_menu");
-        const visionRes = await extractMenuWithVision(
-          allCandidateImages.slice(0, 4),
+    if (shouldRunPhotoStep) {
+      if (useHybridMode) {
+        attemptedStrategies.push("enrich_hybrid_ocr_llm");
+        const maxImages = Math.max(
+          1,
+          Math.min(opts?.visionMaxImages ?? 4, 8),
+        );
+        const ocrRunner = resolveInternalOcrRunner(opts);
+        const hybridRes = await extractMenuHybrid(
+          allCandidateImages.slice(0, maxImages),
           {
-            visionApiKey: opts!.visionApiKey,
+            ocrRunner,
+            visionApiKey: opts?.visionApiKey,
+            provider: opts?.visionProvider,
+            model: opts?.visionModel,
+            apiBaseUrl: opts?.visionBaseUrl,
+            maxImages,
+            menuLanguage: opts?.visionMenuLanguage,
+            minConfidence: opts?.visionMinConfidence,
             fetch: opts?.fetch,
             resolveDns: opts?.resolveDns,
             timeoutMs: remainingMs(),
             defaultCurrency: venue.currency || "TND",
           },
         );
-        diagnostics.push(...visionRes.diagnostics);
-        if (visionRes.ok && visionRes.items.length > 0) {
-          venue.menu = filterValidMenuItems(visionRes.items).slice(0, MAX_MENU_ITEMS);
+        diagnostics.push(...hybridRes.diagnostics);
+        if (hybridRes.ocrPhotosProcessed > 0) {
+          attemptedStrategies.push("enrich_ocr_menu");
+        }
+        if (hybridRes.textLlmCalls > 0) {
+          attemptedStrategies.push("enrich_text_llm_menu");
+        }
+        if (hybridRes.visionPhotosAnalyzed > 0) {
+          attemptedStrategies.push("enrich_vision_menu");
+        }
+        if (hybridRes.ok && hybridRes.items.length > 0) {
+          const filteredHybrid = filterValidMenuItems(hybridRes.items);
+          if (venue.menu.length === 0) {
+            venue.menu = filteredHybrid.slice(0, MAX_MENU_ITEMS);
+          } else {
+            const seenKeys = new Set<string>();
+            const mergedMenu = [];
+            for (const item of [...filteredHybrid, ...venue.menu]) {
+              const key = `${normalizeMultilingualText(item.name)}:${item.priceMillimes ?? ""}`;
+              if (seenKeys.has(key)) continue;
+              seenKeys.add(key);
+              mergedMenu.push(item);
+              if (mergedMenu.length >= MAX_MENU_ITEMS) break;
+            }
+            venue.menu = mergedMenu;
+          }
+          if (hybridRes.currency && !venue.currency) {
+            venue.currency = hybridRes.currency;
+          }
+        }
+      } else {
+        // 1. OCR ONLY when opts?.enableOcr === true (NEVER call ocrRunner when enableOcr === false or undefined!)
+        if (venue.menu.length === 0 && opts?.enableOcr === true) {
+          attemptedStrategies.push("enrich_ocr_menu");
+          const ocrItems = await runOcrOnCandidateImages(
+            allCandidateImages,
+            venue.currency,
+            deadlineAt,
+            opts,
+            diagnostics,
+            secrets,
+          );
+          if (ocrItems.length > 0) {
+            venue.menu = ocrItems.slice(0, MAX_MENU_ITEMS);
+          }
+        }
+
+        // 2. Vision LLM extraction when menu is empty (or visionPreferExtraction is enabled) and Vision LLM is configured
+        if (
+          (venue.menu.length === 0 || opts?.visionPreferExtraction === true) &&
+          hasVisionTarget &&
+          Date.now() < deadlineAt
+        ) {
+          attemptedStrategies.push("enrich_vision_menu");
+          const maxImages = Math.max(
+            1,
+            Math.min(opts?.visionMaxImages ?? 4, 8),
+          );
+          const visionRes = await extractMenuWithVision(
+            allCandidateImages.slice(0, maxImages),
+            {
+              visionApiKey: opts?.visionApiKey,
+              provider: opts?.visionProvider,
+              model: opts?.visionModel,
+              apiBaseUrl: opts?.visionBaseUrl,
+              maxImages,
+              menuLanguage: opts?.visionMenuLanguage,
+              minConfidence: opts?.visionMinConfidence,
+              fetch: opts?.fetch,
+              resolveDns: opts?.resolveDns,
+              timeoutMs: remainingMs(),
+              defaultCurrency: venue.currency || "TND",
+            },
+          );
+          diagnostics.push(...visionRes.diagnostics);
+          if (visionRes.ok && visionRes.items.length > 0) {
+            const filteredVision = filterValidMenuItems(visionRes.items);
+            if (venue.menu.length === 0) {
+              venue.menu = filteredVision.slice(0, MAX_MENU_ITEMS);
+            } else {
+              const seenKeys = new Set<string>();
+              const mergedMenu = [];
+              for (const item of [...filteredVision, ...venue.menu]) {
+                const key = `${normalizeMultilingualText(item.name)}:${item.priceMillimes ?? ""}`;
+                if (seenKeys.has(key)) continue;
+                seenKeys.add(key);
+                mergedMenu.push(item);
+                if (mergedMenu.length >= MAX_MENU_ITEMS) break;
+              }
+              venue.menu = mergedMenu;
+            }
+            if (visionRes.currency && !venue.currency) {
+              venue.currency = visionRes.currency;
+            }
+          }
         }
       }
     }

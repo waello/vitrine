@@ -116,6 +116,11 @@ Batch options:
   --export-csv              Also write <out>/venues.csv
   --sidecar <url>           Optional Playwright sidecar URL
   --ocr                     Enable OCR extraction for menu images
+  --vision-model <model>    OpenAI / custom Vision LLM model (default: gpt-4o-mini)
+  --vision-base-url <url>   Optional OpenAI-compatible API base URL
+  --max-menu-images <N>     Max menu photos analyzed per place (1..8)
+  --menu-language <code>    Optional ISO 639-1 menu language hint (e.g. fr, ar, en)
+  --prefer-vision           Run Vision LLM on menu photos even when text menu items exist
   --strict                  Exit non-zero if any input fails
   --job-id <id>             Custom batch job ID
   --timeout-ms <N>          Per-request timeout in ms
@@ -127,6 +132,7 @@ const BOOLEAN_FLAGS = new Set([
   "resume",
   "export-csv",
   "ocr",
+  "prefer-vision",
   "strict",
   "arabic",
 ]);
@@ -134,7 +140,20 @@ const BOOLEAN_FLAGS = new Set([
 const GLOBAL_FLAGS = new Set(["help", "h"]);
 
 const COMMAND_ALLOWED_FLAGS = {
-  extract: new Set(["help", "h", "url", "out", "sidecar", "ocr", "timeout-ms"]),
+  extract: new Set([
+    "help",
+    "h",
+    "url",
+    "out",
+    "sidecar",
+    "ocr",
+    "vision-model",
+    "vision-base-url",
+    "max-menu-images",
+    "menu-language",
+    "prefer-vision",
+    "timeout-ms",
+  ]),
   batch: new Set([
     "help",
     "h",
@@ -148,6 +167,11 @@ const COMMAND_ALLOWED_FLAGS = {
     "export-csv",
     "sidecar",
     "ocr",
+    "vision-model",
+    "vision-base-url",
+    "max-menu-images",
+    "menu-language",
+    "prefer-vision",
     "strict",
     "job-id",
     "timeout-ms",
@@ -272,9 +296,58 @@ function buildTransportFromFlags(flags) {
   if (process.env.VITRINE_SOCIAL_PROXY_URL?.trim()) {
     transport.socialProxyUrl = process.env.VITRINE_SOCIAL_PROXY_URL.trim();
   }
-  if (process.env.VITRINE_VISION_API_KEY?.trim()) {
-    transport.visionApiKey = process.env.VITRINE_VISION_API_KEY.trim();
+
+  const visionKey =
+    process.env.VITRINE_VISION_API_KEY?.trim() ||
+    process.env.OPENAI_API_KEY?.trim() ||
+    process.env.GEMINI_API_KEY?.trim() ||
+    process.env.ANTHROPIC_API_KEY?.trim();
+  if (visionKey) {
+    transport.visionApiKey = visionKey;
   }
+  const visionProvider = process.env.VITRINE_VISION_PROVIDER?.trim().toLowerCase();
+  if (
+    visionProvider === "openai" ||
+    visionProvider === "gemini" ||
+    visionProvider === "anthropic"
+  ) {
+    transport.visionProvider = visionProvider;
+  }
+  const visionModel =
+    typeof flags["vision-model"] === "string" && flags["vision-model"].trim()
+      ? flags["vision-model"].trim()
+      : process.env.VITRINE_VISION_MODEL?.trim() ||
+        process.env.OPENAI_VISION_MODEL?.trim();
+  if (visionModel) {
+    transport.visionModel = visionModel;
+  }
+  const visionBaseUrl =
+    typeof flags["vision-base-url"] === "string" &&
+    flags["vision-base-url"].trim()
+      ? flags["vision-base-url"].trim()
+      : process.env.VITRINE_VISION_BASE_URL?.trim() ||
+        process.env.OPENAI_BASE_URL?.trim();
+  if (visionBaseUrl) {
+    transport.visionBaseUrl = visionBaseUrl;
+  }
+  const maxMenuImages = parseOptionalInt(
+    flags["max-menu-images"],
+    "max-menu-images",
+    1,
+  );
+  if (maxMenuImages !== undefined) {
+    transport.visionMaxImages = Math.min(8, maxMenuImages);
+  }
+  if (
+    typeof flags["menu-language"] === "string" &&
+    flags["menu-language"].trim()
+  ) {
+    transport.visionMenuLanguage = flags["menu-language"].trim();
+  }
+  if (flags["prefer-vision"] === true) {
+    transport.visionPreferExtraction = true;
+  }
+
   if (process.env.GOOGLE_PLACES_API_KEY?.trim()) {
     transport.googlePlacesApiKey = process.env.GOOGLE_PLACES_API_KEY.trim();
   }

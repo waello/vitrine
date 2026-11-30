@@ -1,6 +1,19 @@
 import { env } from "cloudflare:workers";
 import { z } from "zod";
 import { getVitrineUser } from "../../vitrine-auth";
+import {
+  exportMenuDatasetToCsv,
+  exportMenuDatasetToJson,
+  exportMenuDatasetToJsonl,
+  isValidPlaceId,
+  placeIdToMapsUrl,
+  toFlatMenuDatasetRows,
+} from "../../../lib/extractors/maps-menu-scraper";
+import {
+  getVisionRuntimeStatus,
+  readVisionTransportFromEnv,
+} from "../../../lib/extractors/vision-menu";
+import { runAiVenueAgent } from "../../../lib/pipeline/ai-venue-agent";
 import { parseBatchInputs } from "../../../lib/pipeline/batch-runner";
 import {
   discoverTunisiaSeeds,
@@ -64,11 +77,20 @@ const postBodySchema = z.object({
   maxExecute: z.number().int().min(0).max(MAX_SYNC_CLAMP).optional(),
   name: z.string().trim().max(200).optional(),
   urls: z.array(z.string()).max(MAX_BATCH_INPUTS + 1).optional(),
+  placeIds: z.array(z.string().trim().min(1).max(200)).max(MAX_BATCH_INPUTS + 1).optional(),
   csv: z.string().max(MAX_BODY_BYTES).optional(),
   jsonl: z.string().max(MAX_BODY_BYTES).optional(),
   governorate: z.string().trim().max(200).optional(),
   kind: z.string().trim().max(40).optional(),
   publish: z.boolean().optional(),
+  visionModel: z.string().trim().min(1).max(120).optional(),
+  maxMenuImages: z.number().int().min(1).max(8).optional(),
+  menuLanguage: z.string().trim().regex(/^[a-z]{2}(?:-[a-z]{2})?$/i).optional(),
+  minConfidence: z.number().min(0).max(1).optional(),
+  preferVision: z.boolean().optional(),
+  extractionMode: z.enum(["hybrid", "vision_only", "ai_agent"]).optional(),
+  agentMaxSteps: z.number().int().min(2).max(10).optional(),
+  openaiApiKey: z.string().trim().min(1).max(300).optional(),
 });
 
 function json(data: unknown, status = 200) {
@@ -95,8 +117,10 @@ function collectConfiguredSecrets(): string[] {
     "VITRINE_SOCIAL_PROXY_URL",
     "GOOGLE_PLACES_API_KEY",
     "VITRINE_VISION_API_KEY",
-    "GEMINI_API_KEY",
     "OPENAI_API_KEY",
+    "GEMINI_API_KEY",
+    "ANTHROPIC_API_KEY",
+    "VITRINE_SIDECAR_TOKEN",
   ];
   const out: string[] = [];
   for (const key of keys) {
@@ -119,7 +143,17 @@ function toSidecarFetcher(
   };
 }
 
-function buildTransportOptions(): TransportOptions {
+function buildTransportOptions(overrides?: {
+  visionModel?: string;
+  maxMenuImages?: number;
+  menuLanguage?: string;
+  minConfidence?: number;
+  preferVision?: boolean;
+  extractionMode?: "hybrid" | "vision_only" | "ai_agent";
+  agentMaxSteps?: number;
+  openaiApiKey?: string;
+}): TransportOptions {
+  const visionEnv = readVisionTransportFromEnv(readRuntimeEnv);
   return {
     fetch: createResilientFetch(globalThis.fetch),
     sidecarFetcher: toSidecarFetcher(env.CUSTOMER_HTTP_MAPS_IMPORT),
@@ -132,12 +166,32 @@ function buildTransportOptions(): TransportOptions {
     igSessionId: readRuntimeEnv("VITRINE_IG_SESSIONID"),
     socialProxyUrl: readRuntimeEnv("VITRINE_SOCIAL_PROXY_URL"),
     googlePlacesApiKey: readRuntimeEnv("GOOGLE_PLACES_API_KEY"),
-    visionApiKey:
-      readRuntimeEnv("VITRINE_VISION_API_KEY") ||
-      readRuntimeEnv("GEMINI_API_KEY") ||
-      readRuntimeEnv("OPENAI_API_KEY"),
+    ...visionEnv,
+    ...(overrides?.openaiApiKey
+      ? { visionApiKey: overrides.openaiApiKey, visionProvider: "openai" as const }
+      : {}),
+    ...(overrides?.visionModel ? { visionModel: overrides.visionModel } : {}),
+    ...(overrides?.maxMenuImages
+      ? { visionMaxImages: overrides.maxMenuImages }
+      : {}),
+    ...(overrides?.menuLanguage
+      ? { visionMenuLanguage: overrides.menuLanguage }
+      : {}),
+    ...(overrides?.minConfidence !== undefined
+      ? { visionMinConfidence: overrides.minConfidence }
+      : {}),
+    ...(overrides?.preferVision !== undefined
+      ? { visionPreferExtraction: overrides.preferVision }
+      : {}),
+    ...(overrides?.extractionMode
+      ? { extractionMode: overrides.extractionMode }
+      : {}),
+    ...(overrides?.agentMaxSteps
+      ? { agentMaxSteps: overrides.agentMaxSteps }
+      : {}),
     enableOcr: false,
-    timeoutMs: PER_ITEM_TIMEOUT_MS,
+    timeoutMs:
+      overrides?.extractionMode === "ai_agent" ? 35_000 : PER_ITEM_TIMEOUT_MS,
   };
 }
 
@@ -342,7 +396,18 @@ async function runWorkUnits(params: {
       const startedAt = Date.now();
 
       try {
-        const res = await extractSource(unit.inputUrl, transportOpts);
+        const res =
+          transportOpts.extractionMode === "ai_agent"
+            ? await runAiVenueAgent(unit.inputUrl, {
+                maxSteps: transportOpts.agentMaxSteps ?? 6,
+                maxMenuImages: transportOpts.visionMaxImages ?? 4,
+                menuLanguage: transportOpts.visionMenuLanguage,
+                minConfidence: transportOpts.visionMinConfidence,
+                visionModel: transportOpts.visionModel,
+                timeoutMs: transportOpts.timeoutMs,
+                transport: transportOpts,
+              })
+            : await extractSource(unit.inputUrl, transportOpts);
         const durationMs = Math.max(0, res.durationMs || Date.now() - startedAt);
 
         await enqueueCommit(async () => {
@@ -764,6 +829,7 @@ export async function GET(request: Request) {
   const searchParams = new URL(request.url).searchParams;
   const jobId = searchParams.get("jobId")?.trim() || "";
   const format = searchParams.get("format")?.trim().toLowerCase() || "";
+  const dataset = searchParams.get("dataset")?.trim().toLowerCase() || "";
 
   if (format) {
     if (format !== "csv" && format !== "json" && format !== "jsonl") {
@@ -774,7 +840,7 @@ export async function GET(request: Request) {
     }
 
     let venues: ExtractedVenue[];
-    let fileSlug = "tunisia-catalog";
+    let fileSlug = dataset === "menus" ? "tunisia-menus" : "tunisia-catalog";
     if (jobId) {
       const job = await getImportJob(jobId);
       if (!job) {
@@ -782,7 +848,9 @@ export async function GET(request: Request) {
       }
       const items = await getImportJobItems(jobId);
       venues = await readVenuesForJob(db, items);
-      fileSlug = `batch-${jobId.replace(/[^a-zA-Z0-9_-]/g, "").slice(0, 48) || "export"}`;
+      const safeId =
+        jobId.replace(/[^a-zA-Z0-9_-]/g, "").slice(0, 48) || "export";
+      fileSlug = dataset === "menus" ? `batch-${safeId}-menus` : `batch-${safeId}`;
     } else {
       venues = await readVenuesFromDb(db);
     }
@@ -790,7 +858,22 @@ export async function GET(request: Request) {
     let body: string;
     let contentType: string;
     let ext: string;
-    if (format === "csv") {
+    if (dataset === "menus") {
+      const menuRows = toFlatMenuDatasetRows(venues);
+      if (format === "csv") {
+        body = exportMenuDatasetToCsv(menuRows);
+        contentType = "text/csv; charset=utf-8";
+        ext = "csv";
+      } else if (format === "jsonl") {
+        body = exportMenuDatasetToJsonl(menuRows);
+        contentType = "application/x-ndjson; charset=utf-8";
+        ext = "jsonl";
+      } else {
+        body = exportMenuDatasetToJson(menuRows);
+        contentType = "application/json; charset=utf-8";
+        ext = "json";
+      }
+    } else if (format === "csv") {
       body = exportVenuesToCsv(venues);
       contentType = "text/csv; charset=utf-8";
       ext = "csv";
@@ -835,6 +918,7 @@ export async function GET(request: Request) {
   const limit = Number.isFinite(rawLimit) ? clamp(rawLimit, 1, 200) : 50;
   const jobs = await listImportJobs(limit);
   return json({
+    vision: getVisionRuntimeStatus(readRuntimeEnv),
     jobs: jobs.map((job) => ({
       ...job,
       summary: safeParseJson<Record<string, unknown>>(job.summary_json, {}),
@@ -892,8 +976,20 @@ export async function POST(request: Request) {
   const db = toD1Like(database());
   await ensureSchema(db);
 
-  const transportOpts = buildTransportOptions();
+  const transportOpts = buildTransportOptions({
+    visionModel: data.visionModel,
+    maxMenuImages: data.maxMenuImages,
+    menuLanguage: data.menuLanguage,
+    minConfidence: data.minConfidence,
+    preferVision: data.preferVision,
+    extractionMode: data.extractionMode,
+    agentMaxSteps: data.agentMaxSteps,
+    openaiApiKey: data.openaiApiKey,
+  });
   const secrets = collectConfiguredSecrets();
+  if (data.openaiApiKey && data.openaiApiKey.length >= 4) {
+    secrets.push(data.openaiApiKey);
+  }
 
   if (data.action === "retry-failed" || data.action === "process-pending") {
     if (!data.jobId) {
@@ -1019,8 +1115,35 @@ export async function POST(request: Request) {
         });
         continue;
       }
+      const normalizedUrl =
+        !trimmed.includes("://") && /^ChIJ[A-Za-z0-9_-]{6,}$/.test(trimmed)
+          ? placeIdToMapsUrl(trimmed)
+          : trimmed;
       collectedItems.push({
-        url: trimmed,
+        url: normalizedUrl,
+        ...(canonicalGovernorate && canonicalGovernorate.toLowerCase() !== "all"
+          ? { governorate: canonicalGovernorate }
+          : {}),
+        ...(validatedKind !== "all" ? { kind: validatedKind } : {}),
+      });
+    }
+  }
+
+  if (Array.isArray(data.placeIds) && data.placeIds.length > 0) {
+    sourceType = collectedItems.length > 0 ? "mixed" : "place_ids";
+    for (let i = 0; i < data.placeIds.length; i++) {
+      const rawId = data.placeIds[i].trim();
+      if (!rawId) continue;
+      if (!isValidPlaceId(rawId)) {
+        parseErrors.push({
+          line: i + 1,
+          raw: rawId.slice(0, 200),
+          error: "Invalid Google Maps Place ID.",
+        });
+        continue;
+      }
+      collectedItems.push({
+        url: placeIdToMapsUrl(rawId),
         ...(canonicalGovernorate && canonicalGovernorate.toLowerCase() !== "all"
           ? { governorate: canonicalGovernorate }
           : {}),

@@ -26,6 +26,9 @@ export default async function AdminBatchPage() {
           <a className="login-link" href="/admin">
             Admin overview
           </a>
+          <a className="login-link" href="/admin/menu-scraper">
+            Menu scraper (AI)
+          </a>
           <a className="login-link" href="/dashboard">
             My workspace
           </a>
@@ -35,8 +38,9 @@ export default async function AdminBatchPage() {
       <main className="wrap admin-main">
         <h1>Tunisia batch import</h1>
         <p className="form-help" style={{ marginBottom: "20px" }}>
-          Import Google Maps, Instagram, TikTok, Link-in-Bio, or restaurant
-          website URLs in bulk across all 24 Tunisian governorates.
+          Import Google Maps URLs, Place IDs (ChIJ…), Instagram, TikTok,
+          Link-in-Bio, or restaurant websites in bulk with OpenAI Vision menu
+          extraction.
         </p>
         <VitrineBatchAdmin initialJobs={initialJobs} />
       </main>

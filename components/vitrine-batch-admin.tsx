@@ -102,6 +102,19 @@ export function VitrineBatchAdmin({
   const [csvText, setCsvText] = useState("");
   const [csvFileName, setCsvFileName] = useState("");
   const [csvLineCount, setCsvLineCount] = useState(0);
+  const [visionModel, setVisionModel] = useState("gpt-6-luna");
+  const [openaiApiKey, setOpenaiApiKey] = useState("");
+  const [extractionMode, setExtractionMode] = useState<
+    "hybrid" | "ai_agent" | "vision_only"
+  >("hybrid");
+  const [maxMenuImages, setMaxMenuImages] = useState(4);
+  const [menuLanguage, setMenuLanguage] = useState("");
+  const [preferVision, setPreferVision] = useState(false);
+  const [visionStatus, setVisionStatus] = useState<{
+    configured: boolean;
+    provider: string | null;
+    model: string;
+  } | null>(null);
 
   const [submitting, setSubmitting] = useState(false);
   const [submitError, setSubmitError] = useState("");
@@ -125,13 +138,57 @@ export function VitrineBatchAdmin({
         cache: "no-store",
       });
       if (!response.ok) return;
-      const data = (await response.json()) as { jobs?: ImportJob[] };
+      const data = (await response.json()) as {
+        jobs?: ImportJob[];
+        vision?: {
+          configured: boolean;
+          provider: string | null;
+          model: string;
+        };
+      };
       if (Array.isArray(data.jobs)) {
         setJobs(data.jobs);
+      }
+      if (data.vision) {
+        setVisionStatus(data.vision);
+        if (data.vision.model) {
+          setVisionModel((prev) => prev || data.vision!.model);
+        }
       }
     } catch {
       // Ignore transient refresh failures
     }
+  }, []);
+
+  useEffect(() => {
+    let cancelled = false;
+    async function loadInitialStatus() {
+      try {
+        const response = await fetch("/api/batch-import?limit=50", {
+          cache: "no-store",
+        });
+        if (!response.ok || cancelled) return;
+        const data = (await response.json()) as {
+          vision?: {
+            configured: boolean;
+            provider: string | null;
+            model: string;
+          };
+        };
+        if (!cancelled && data.vision) {
+          setVisionStatus(data.vision);
+          if (data.vision.model) {
+            setVisionModel((prev) => prev || data.vision!.model);
+          }
+        }
+      } catch {
+        // Ignore transient status fetch failures
+      }
+    }
+    void loadInitialStatus();
+    return () => {
+      cancelled = true;
+    };
   }, []);
 
   const loadJobDetail = useCallback(async (jobId: string, silent = false) => {
@@ -255,6 +312,12 @@ export function VitrineBatchAdmin({
         governorate: governorate || undefined,
         urls: parsedUrls.length > 0 ? parsedUrls : undefined,
         csv: csvText.trim() || undefined,
+        visionModel: visionModel.trim() || undefined,
+        openaiApiKey: openaiApiKey.trim() || undefined,
+        extractionMode,
+        maxMenuImages,
+        menuLanguage: menuLanguage || undefined,
+        preferVision,
       });
       setSubmitNotice(
         `Batch job started (${created.total} ${created.total === 1 ? "item" : "items"}, status: ${created.status}).`,
@@ -313,7 +376,31 @@ export function VitrineBatchAdmin({
   return (
     <div style={{ display: "grid", gap: "24px" }}>
       <section className="panel admin-directory">
-        <h2>New batch import</h2>
+        <div
+          style={{
+            display: "flex",
+            alignItems: "center",
+            justifyContent: "space-between",
+            flexWrap: "wrap",
+            gap: "12px",
+            marginBottom: "12px",
+          }}
+        >
+          <h2 style={{ margin: 0 }}>New batch import</h2>
+          {visionStatus && (
+            <span
+              className={
+                visionStatus.configured
+                  ? "status-pill status-confirmed"
+                  : "status-pill status-completed"
+              }
+            >
+              {visionStatus.configured
+                ? `OpenAI Vision ready (${visionStatus.model})`
+                : "Vision LLM unconfigured (set OPENAI_API_KEY)"}
+            </span>
+          )}
+        </div>
         <form
           className="setup-form"
           style={{ padding: 0 }}
@@ -346,17 +433,109 @@ export function VitrineBatchAdmin({
             </label>
           </div>
 
+          <div className="form-row">
+            <label>
+              Extraction engine <small>OCR-first vs. AI Agent</small>
+              <select
+                value={extractionMode}
+                onChange={(event) =>
+                  setExtractionMode(
+                    event.target.value as "hybrid" | "ai_agent" | "vision_only",
+                  )
+                }
+              >
+                <option value="hybrid">
+                  Hybrid: Internal OCR → Text LLM → Vision fallback
+                </option>
+                <option value="ai_agent">
+                  Deep AI Agent: Multi-URL Crawler + OCR + Vision
+                </option>
+                <option value="vision_only">Direct Vision Only</option>
+              </select>
+            </label>
+            <label>
+              OpenAI model <small>Official ChatGPT API</small>
+              <select
+                value={visionModel}
+                onChange={(event) => setVisionModel(event.target.value)}
+              >
+                <option value="gpt-6-luna">gpt-6-luna (default)</option>
+                <option value="gpt-4o-mini">gpt-4o-mini</option>
+                <option value="gpt-4o">gpt-4o</option>
+                <option value="gpt-4.1-mini">gpt-4.1-mini</option>
+                <option value="gpt-4.1">gpt-4.1</option>
+              </select>
+            </label>
+            <label>
+              OpenAI API key{" "}
+              <small>Optional (uses server OPENAI_API_KEY if blank)</small>
+              <input
+                type="password"
+                autoComplete="off"
+                value={openaiApiKey}
+                placeholder="sk-proj-..."
+                onChange={(event) => setOpenaiApiKey(event.target.value)}
+              />
+            </label>
+            <label>
+              Max menu photos / place <small>(1–8)</small>
+              <input
+                type="number"
+                min={1}
+                max={8}
+                value={maxMenuImages}
+                onChange={(event) =>
+                  setMaxMenuImages(
+                    Math.max(1, Math.min(8, Number(event.target.value) || 4)),
+                  )
+                }
+              />
+            </label>
+            <label>
+              Menu language <small>Optional ISO 639-1</small>
+              <select
+                value={menuLanguage}
+                onChange={(event) => setMenuLanguage(event.target.value)}
+              >
+                <option value="">Auto-detect</option>
+                <option value="fr">French (fr)</option>
+                <option value="ar">Arabic (ar)</option>
+                <option value="en">English (en)</option>
+                <option value="it">Italian (it)</option>
+              </select>
+            </label>
+          </div>
+
+          <label
+            style={{
+              display: "flex",
+              alignItems: "center",
+              gap: "8px",
+              flexDirection: "row",
+            }}
+          >
+            <input
+              type="checkbox"
+              checked={preferVision}
+              onChange={(event) => setPreferVision(event.target.checked)}
+              style={{ width: "auto" }}
+            />
+            <span>
+              Prefer OpenAI Vision extraction on Google Maps menu photos
+            </span>
+          </label>
+
           <label>
-            Venue links{" "}
+            Venue links or Place IDs{" "}
             <small>
-              One URL per line (Google Maps, Instagram, TikTok, Linktree,
-              Website)
+              One URL or ChIJ… Place ID per line (Google Maps, Instagram,
+              TikTok, Linktree, Website)
             </small>
             <textarea
               rows={6}
               value={urlsText}
               placeholder={
-                "https://maps.app.goo.gl/...\nhttps://www.instagram.com/p/...\nhttps://www.tiktok.com/@..."
+                "https://maps.app.goo.gl/...\nChIJZ2rw6ac5qBQRKgoWMAqIY3E\nhttps://www.instagram.com/p/..."
               }
               onChange={(event) => setUrlsText(event.target.value)}
             />
@@ -552,14 +731,28 @@ export function VitrineBatchAdmin({
                 href={`/api/batch-import?jobId=${encodeURIComponent(activeJob.id)}&format=csv`}
                 download
               >
-                <Icon name="download" /> Export CSV
+                <Icon name="download" /> Export Venues CSV
               </a>
               <a
                 className="button button-neutral"
                 href={`/api/batch-import?jobId=${encodeURIComponent(activeJob.id)}&format=json`}
                 download
               >
-                <Icon name="download" /> Export JSON
+                <Icon name="download" /> Export Venues JSON
+              </a>
+              <a
+                className="button button-neutral"
+                href={`/api/batch-import?jobId=${encodeURIComponent(activeJob.id)}&dataset=menus&format=csv`}
+                download
+              >
+                <Icon name="download" /> Export Menus CSV
+              </a>
+              <a
+                className="button button-neutral"
+                href={`/api/batch-import?jobId=${encodeURIComponent(activeJob.id)}&dataset=menus&format=json`}
+                download
+              >
+                <Icon name="download" /> Export Menus JSON
               </a>
             </div>
           </div>

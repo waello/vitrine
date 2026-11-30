@@ -33,9 +33,12 @@ export const ExtractedMenuItemSchema = z.object({
   currency: z.string().trim().min(3).max(6).default("TND"),
   variants: z.array(MenuVariantSchema).optional(),
   tags: z.array(z.string().trim().min(1).max(40)).optional(),
+  language: z.string().trim().min(2).max(12).optional(),
   photoUrl: urlString.optional(),
+  menuImageUrl: urlString.optional(),
   sourceUrl: urlString.optional(),
   confidence: z.number().min(0).max(1).optional(),
+  scrapedAt: z.string().trim().max(40).optional(),
 });
 export type ExtractedMenuItem = z.infer<typeof ExtractedMenuItemSchema>;
 
@@ -223,6 +226,15 @@ export interface TransportOptions {
   enableOcr?: boolean;
   ocrRunner?: (imageUrl: string) => Promise<string>;
   visionApiKey?: string;
+  visionProvider?: "openai" | "gemini" | "anthropic";
+  visionModel?: string;
+  visionBaseUrl?: string;
+  visionMaxImages?: number;
+  visionMenuLanguage?: string;
+  visionMinConfidence?: number;
+  visionPreferExtraction?: boolean;
+  extractionMode?: "hybrid" | "vision_only" | "ai_agent";
+  agentMaxSteps?: number;
   googlePlacesApiKey?: string;
   igSessionId?: string;
   socialProxyUrl?: string;

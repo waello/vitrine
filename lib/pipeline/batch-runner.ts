@@ -159,6 +159,7 @@ function collectSecrets(transport?: TransportOptions): string[] {
     transport?.igSessionId,
     transport?.visionApiKey,
     transport?.googlePlacesApiKey,
+    ...collectUrlSecrets(transport?.visionBaseUrl),
     ...collectUrlSecrets(transport?.socialProxyUrl),
     ...collectUrlSecrets(transport?.sidecarUrl),
   ];
@@ -170,6 +171,8 @@ function collectSecrets(transport?: TransportOptions): string[] {
       process.env.ANTHROPIC_API_KEY,
       process.env.GEMINI_API_KEY,
       process.env.GOOGLE_PLACES_API_KEY,
+      ...collectUrlSecrets(process.env.VITRINE_VISION_BASE_URL),
+      ...collectUrlSecrets(process.env.OPENAI_BASE_URL),
       ...collectUrlSecrets(process.env.VITRINE_SOCIAL_PROXY_URL),
       ...collectUrlSecrets(process.env.VITRINE_SIDECAR_URL),
     );

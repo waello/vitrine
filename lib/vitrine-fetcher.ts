@@ -172,6 +172,11 @@ function isApiAuthHost(hostname: string): boolean {
     h === "places.googleapis.com" ||
     h === "generativelanguage.googleapis.com" ||
     h === "api.openai.com" ||
+    h === "api.anthropic.com" ||
+    h === "openrouter.ai" ||
+    h === "api.groq.com" ||
+    h === "api.together.xyz" ||
+    h === "api.fireworks.ai" ||
     h === "maps-import.invalid"
   );
 }

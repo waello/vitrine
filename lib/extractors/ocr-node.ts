@@ -646,3 +646,63 @@ export function createNodeOcrRunner(
 ): (imageUrl: string) => Promise<string> {
   return (imageUrl: string) => recognizeMenuImageNode(imageUrl, opts);
 }
+
+export function createSidecarOcrRunner(
+  opts?: Pick<
+    TransportOptions,
+    "sidecarFetcher" | "sidecarUrl" | "sidecarUrls" | "sidecarToken" | "fetch" | "timeoutMs"
+  >,
+): ((imageUrl: string) => Promise<string>) | undefined {
+  const fetcher = opts?.sidecarFetcher;
+  const directBase =
+    opts?.sidecarUrl?.trim() || opts?.sidecarUrls?.[0]?.trim() || "";
+  if (!fetcher && !directBase) return undefined;
+
+  const fetchImpl = fetcher ? fetcher.fetch : opts?.fetch ?? globalThis.fetch;
+  const endpoint = fetcher
+    ? "https://maps-import.invalid/ocr"
+    : `${directBase.replace(/\/+$/, "")}/ocr`;
+  const timeoutMs = Math.min(opts?.timeoutMs ?? 20_000, 25_000);
+
+  return async (imageUrl: string): Promise<string> => {
+    const trimmed = imageUrl.trim();
+    if (!trimmed) return "";
+    const payload = trimmed.startsWith("data:")
+      ? { base64: trimmed }
+      : { url: trimmed };
+    const headers: Record<string, string> = {
+      "Content-Type": "application/json",
+    };
+    if (opts?.sidecarToken?.trim()) {
+      headers.Authorization = `Bearer ${opts.sidecarToken.trim()}`;
+    }
+    const res = await fetchImpl(endpoint, {
+      method: "POST",
+      headers,
+      signal: AbortSignal.timeout(timeoutMs),
+      body: JSON.stringify(payload),
+    });
+    if (!res.ok) {
+      await res.body?.cancel().catch(() => {});
+      return "";
+    }
+    const data = (await res.json()) as { text?: unknown };
+    return typeof data.text === "string" ? data.text : "";
+  };
+}
+
+export function resolveInternalOcrRunner(
+  opts?: TransportOptions,
+): ((imageUrl: string) => Promise<string>) | undefined {
+  if (opts?.ocrRunner) return opts.ocrRunner;
+  const sidecarRunner = createSidecarOcrRunner(opts);
+  if (sidecarRunner) return sidecarRunner;
+  if (isNodeRuntime()) {
+    return createNodeOcrRunner({
+      fetch: opts?.fetch,
+      resolveDns: opts?.resolveDns,
+      timeoutMs: opts?.timeoutMs,
+    });
+  }
+  return undefined;
+}

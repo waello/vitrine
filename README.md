@@ -137,3 +137,18 @@ VITRINE_GOSOM_BIN=/opt/vitrine/gosom node scripts/gosom-service.mjs
 It listens on loopback port 8788. Set `VITRINE_PLAYWRIGHT_MODULE` to the absolute path of the installed Playwright driver's `package/index.mjs` to enable discovery of visible Maps menu and ordering links. The optional `VITRINE_CHROMIUM_BIN` points to an installed headless Chromium executable. These paths can reuse Gosom's Playwright runtime. The reader uses a fresh browser context and requires no Google API key or account.
 
 Connect the service to Sites through a registered private HTTP tunnel using the alias `maps_import` to supply `CUSTOMER_HTTP_MAPS_IMPORT`. The regional directory remains available as a fallback. The preview displays up to five photos and three short review excerpts from the listing. Prices come from the restaurant's linked public menu or ordering storefront. Check imported prices before publishing.
+
+### OpenAI Hybrid OCR & Autonomous AI Menu Scraper
+
+Vitrine's internal admin tool includes a Google Maps Venue & Menu Scraper at `/admin/menu-scraper` (backed by `GET/POST /api/admin/menu-scraper`) and flat menu-dataset exports (`GET /api/batch-import?dataset=menus&format=csv|json|jsonl`). Both `/admin/menu-scraper` and `/admin/batch` support three extraction engines:
+
+- **Hybrid (`hybrid`, default)**: runs free internal Tesseract OCR first (locally in Node or via sidecar `POST /ocr`), structures raw OCR text with a cheap text-only OpenAI call, and escalates to Vision only for photos where OCR fails or confidence is low.
+- **Deep AI Agent (`ai_agent`)**: autonomous OpenAI tool-calling agent that inspects Google Maps, follows discovered links (website, PDFs, Link-in-Bio, Instagram/TikTok), runs internal OCR first, escalates to Vision only if needed, and returns a full venue profile, menu dataset, and step-by-step execution trace.
+- **Direct Vision Only (`vision_only`)**: sends menu photos directly to Vision LLM.
+
+Configure OpenAI / custom OpenAI-compatible LLMs via server environment secrets:
+
+- `OPENAI_API_KEY`: Official OpenAI / ChatGPT API key (set in `.dev.vars` / `.env.local` locally, Cloudflare deployment secrets in production, or paste directly in `/admin/menu-scraper` for a session)
+- `OPENAI_VISION_MODEL` / `VITRINE_VISION_MODEL`: Model ID (defaults to `gpt-6-luna`; supports `gpt-4o-mini`, `gpt-4o`, `gpt-4.1-mini`, `gpt-4.1`, or custom model IDs)
+- `OPENAI_BASE_URL` / `VITRINE_VISION_BASE_URL`: Optional OpenAI-compatible endpoint (e.g. OpenRouter, Groq, Ollama, vLLM)
+- `VITRINE_VISION_PROVIDER`: Optional explicit provider override (`openai`, `gemini`, or `anthropic`)
